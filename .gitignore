@@ -1,0 +1,27 @@
+# Build outputs and binaries
+build/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.sys
+*.cat
+
+# Firmware, EFS snapshots, and raw disk images (NEVER commit!)
+*.mbn
+*.mdt
+*.elf
+*.bin
+*.img
+*.b[0-9][0-9]
+efs/
+
+# Python / editor artifacts
+__pycache__/
+*.pyc
+.vscode/
+.vs/

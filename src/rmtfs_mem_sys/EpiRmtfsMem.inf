@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: MIT
+; EpiRmtfsMem.inf - Stage 0 KMDF 1.31 DMA shared-memory helper for Nothing Phone (1) "spacewar" (SM7325)
+; Provides a 3 MiB < 4 GiB contiguous DMA buffer + QcTrEE QCOM_SCM_MP_ASSIGN helper for epirmtfs.exe.
+;
+; ROOT\EPIRMTFSMEM : root-enumerated devnode (devcon install), requires zero DSDT edits.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/29/2026,1.0.0.3
+CatalogFile = epirmtfsmem.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiRmtfsMem.sys = 1
+
+[DestinationDirs]
+EpiRmtfsMem.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiRmtfsMem, NTarm64.10.0...22000
+
+[EpiRmtfsMem.NTarm64.10.0...22000]
+%DeviceDesc% = EpiRmtfsMem_Device, ROOT\EPIRMTFSMEM
+
+[EpiRmtfsMem_Device.NT]
+CopyFiles = EpiRmtfsMem.CopyFiles
+
+[EpiRmtfsMem.CopyFiles]
+EpiRmtfsMem.sys
+
+[EpiRmtfsMem_Device.NT.Services]
+AddService = EpiRmtfsMem, 0x00000002, EpiRmtfsMem.Service
+
+[EpiRmtfsMem.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EpiRmtfsMem.sys
+AddReg        = EpiRmtfsMem.Service.AddReg
+
+; 0x00010003: REG_DWORD, preserve existing value on reinstall
+;   AutoAssignMss  0: explicit IOCTL_EPIRMTFSMEM_ASSIGN_MSS only (default safe bring-up)
+;                  1: invoke QCOM_SCM_MP_ASSIGN (HLOS -> HLOS|MSS_MSA RW) during PrepareHardware
+[EpiRmtfsMem.Service.AddReg]
+HKR,Parameters,AutoAssignMss,0x00010003,0
+
+[EpiRmtfsMem_Device.NT.Wdf]
+KmdfService = EpiRmtfsMem, EpiRmtfsMem.Wdf
+
+[EpiRmtfsMem.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) RMTFS Shared Memory Helper Install Disk"
+DeviceDesc   = "Nothing Phone (1) Modem RMTFS DMA Memory Helper"
+ServiceName  = "Nothing Phone (1) Modem RMTFS DMA Memory Helper (EpiRmtfsMem)"
