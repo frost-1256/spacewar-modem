@@ -133,11 +133,11 @@ EPI_TEST(UimDualSimCardAndSlotsGolden) {
     CHECK_EQ(cs.cards[0].apps[0].app_state, uint8_t(7));
     CHECK_EQ(cs.cards[1].card_state, uint8_t(0));
 
-    // UIM_GET_SLOTS_STATUS with swapped BCD ICCID "898110..."
+    // UIM_GET_SLOTS_STATUS with swapped BCD ICCID "898110..." (real SM7325 uint32 card/slot enums)
     const std::vector<uint8_t> slots_tlv = {
-        2,                                       // num_slots = 2
-        2, 1, 1, 5, 0x98, 0x18, 0x01, 0x32, 0xF5,  // slot 1 present, active, logical 1, ICCID 898110235
-        1, 0, 2, 0                               // slot 2 absent, inactive, logical 2
+        2,                                                                 // num_slots = 2
+        2, 0, 0, 0,  1, 0, 0, 0,  1, 5, 0x98, 0x18, 0x01, 0x32, 0xF5,     // slot 1 present, active, logical 1, ICCID 898110235
+        1, 0, 0, 0,  0, 0, 0, 0,  2, 0                                     // slot 2 absent, inactive, logical 2
     };
     auto sresp = qmi::MessageBuilder(qmi::kFlagResponse, 11, qmi::msg::kUimGetSlotsStatus)
                      .AddSuccess()

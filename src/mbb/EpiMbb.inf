@@ -1,0 +1,75 @@
+; SPDX-License-Identifier: MIT
+; EpiMbb.inf - Stage 1B Windows 11 ARM64 MBBCx + NetAdapterCx driver for Nothing Phone (1) "spacewar" (SM7325)
+; Supports both standalone root-enumerated verification (ROOT\EPIMBB) and EpiIpa child enumeration (IPAB\EPIMBB).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/30/2026,1.0.0.18
+CatalogFile = epimbb.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiMbb.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName% = EpiMbb, NTarm64.10.0...22000
+
+[EpiMbb.NTarm64.10.0...22000]
+%DeviceDesc% = EpiMbb_Device, ROOT\EPIMBB
+%DeviceDesc% = EpiMbb_Device, IPAB\EPIMBB
+
+[EpiMbb_Device.NT]
+Characteristics           = 0x4     ; NCF_PHYSICAL
+BusType                   = 15      ; PNPBus
+*IfType                   = 243     ; IF_TYPE_WWANPP2
+*MediaType                = 9       ; NdisMediumWirelessWan
+*PhysicalMediaType        = 8       ; NdisPhysicalMediumWirelessWan
+*IfConnectorPresent       = 1
+EnableDhcp                = 0
+*ConnectionType           = 1       ; NET_IF_CONNECTION_DEDICATED
+*DirectionType            = 0       ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType               = 2       ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback         = 0
+NumberOfNetworkInterfaces = 11
+CopyFiles                 = EpiMbb.CopyFiles
+AddReg                    = EpiMbb.Ndi.Reg
+
+[EpiMbb.CopyFiles]
+EpiMbb.sys
+
+[EpiMbb.Ndi.Reg]
+HKR, Ndi\Interfaces, UpperRange, 0, "flpp4, flpp6"
+HKR, Ndi\Interfaces, LowerRange, 0, "ppip"
+HKR, Ndi,            Service,    0, "EpiMbb"
+
+[EpiMbb_Device.NT.Services]
+AddService = EpiMbb, 0x00000002, EpiMbb.Service
+
+[EpiMbb.Service]
+DisplayName    = %ServiceName%
+ServiceType    = 1       ; SERVICE_KERNEL_DRIVER
+StartType      = 3       ; SERVICE_DEMAND_START
+ErrorControl   = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\EpiMbb.sys
+LoadOrderGroup = NDIS
+
+[EpiMbb_Device.NT.Wdf]
+KmdfService = EpiMbb, EpiMbb.Wdf
+
+[EpiMbb.Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) Cellular MBB Driver Install Disk"
+DeviceDesc   = "Snapdragon X53 5G Modem"
+ServiceName  = "Nothing Phone (1) Cellular MBB Driver (EpiMbb)"

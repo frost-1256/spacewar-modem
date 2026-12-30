@@ -430,12 +430,24 @@ private:
             return resp.AddFailure(qmi::err::kNoEntry).Finish();
         }
 
-        // Reuse an empty slot; allocate strictly monotonic non-zero caller_id.
+        // Reuse an existing slot for the same partition (e.g. MPSS SSR reopening without CLOSE)
+        // to match Qualcomm rmtfs behavior and avoid handle-table exhaustion across SSRs.
         HandleSlot* slot = nullptr;
+        bool reused = false;
         for (auto& h : m_handles) {
-            if (!h.in_use) {
+            if (h.in_use && h.partition == part) {
+                m_store.Flush(part);
                 slot = &h;
+                reused = true;
                 break;
+            }
+        }
+        if (!slot) {
+            for (auto& h : m_handles) {
+                if (!h.in_use) {
+                    slot = &h;
+                    break;
+                }
             }
         }
         if (!slot) {
@@ -445,6 +457,7 @@ private:
         }
 
         if (m_next_caller_id == 0) m_next_caller_id = 1;
+        const uint32_t prev_cid = reused ? slot->caller_id : 0u;
         slot->in_use = true;
         slot->caller_id = m_next_caller_id++;
         slot->partition = part;
@@ -452,7 +465,8 @@ private:
 
         Log("OPEN '" + path + "' -> " + PartitionName(part) +
             (IsReadOnlyPartition(part) ? " [RO]" : " [CoW-RW]") +
-            " caller_id=" + std::to_string(slot->caller_id));
+            " caller_id=" + std::to_string(slot->caller_id) +
+            (reused ? (" (replaced caller_id=" + std::to_string(prev_cid) + ")") : ""));
         return resp.AddSuccess().AddU32(0x10, slot->caller_id).Finish();
     }
 

@@ -52,9 +52,9 @@ constexpr uint32_t kSimNotInserted = 0x00000003u;
 constexpr uint32_t kBadSim = 0x00000004u;
 constexpr uint32_t kPinRequired = 0x00000005u;
 constexpr uint32_t kNotInitialized = 0x0000000Eu;
-constexpr uint32_t kNoDeviceSupport = 0x00000012u;
+constexpr uint32_t kNoDeviceSupport = 0x00000009u;
 constexpr uint32_t kInvalidParameters = 0x00000015u;
-constexpr uint32_t kMaxActivatedContexts = 0x00000019u;
+constexpr uint32_t kMaxActivatedContexts = 0x0000000Du;
 }  // namespace status
 
 // Core Basic Connect CIDs.
@@ -63,7 +63,8 @@ constexpr uint32_t kDeviceCaps = 1;
 constexpr uint32_t kSubscriberReadyStatus = 2;
 constexpr uint32_t kRadioState = 3;
 constexpr uint32_t kPin = 4;
-constexpr uint32_t kHomeProvider = 7;
+constexpr uint32_t kHomeProvider = 6;
+constexpr uint32_t kPreferredProviders = 7;
 constexpr uint32_t kRegisterState = 9;
 constexpr uint32_t kPacketService = 10;
 constexpr uint32_t kSignalState = 11;

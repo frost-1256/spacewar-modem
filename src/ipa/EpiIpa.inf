@@ -1,0 +1,77 @@
+; SPDX-License-Identifier: MIT
+; EpiIpa.inf - Stage 1A/1B KMDF 1.33 driver for Qualcomm IPA v4.11 + GSI v2.x
+; Binds to ACPI\QCOM0A6A (\_SB.IPA) on Nothing Phone (1) "spacewar" (SM7325).
+; Safe defaults: BringUpMode=0 (audit only), ReadHwRegs=0, AuditAppsSmmu=0 (opt-in IOCTL only), EnumerateMbbChild=0.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/30/2026,1.0.0.12
+CatalogFile = epiipa.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiIpa.sys = 1
+
+[DestinationDirs]
+EpiIpa.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiIpa, NTarm64.10.0...22000
+
+[EpiIpa.NTarm64.10.0...22000]
+%DeviceDesc% = EpiIpa_Device, ACPI\QCOM0A6A
+
+[EpiIpa_Device.NT]
+CopyFiles = EpiIpa.CopyFiles
+
+[EpiIpa.CopyFiles]
+EpiIpa.sys
+
+[EpiIpa_Device.NT.HW]
+AddReg = EpiIpa_HW.AddReg
+
+[EpiIpa_HW.AddReg]
+HKR,, Security,, "D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+
+[EpiIpa_Device.NT.Services]
+AddService = EpiIpa, 0x00000002, EpiIpa.Service
+
+[EpiIpa.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EpiIpa.sys
+AddReg        = EpiIpa.Service.AddReg
+
+; 0x00010003: REG_DWORD, preserve existing value on reinstall
+; 0x00000002: REG_SZ, preserve existing value on reinstall
+[EpiIpa.Service.AddReg]
+HKR,Parameters,BringUpMode,0x00010003,0
+HKR,Parameters,ReadHwRegs,0x00010003,0
+HKR,Parameters,AuditAppsSmmu,0x00010003,0
+HKR,Parameters,EnumerateMbbChild,0x00010003,0
+HKR,Parameters,SmmuClientId,0x00010003,0xFFFFFFFF
+HKR,Parameters,FwLoadAddr,0x00010003,0x8B100000
+HKR,Parameters,FwCarveoutSize,0x00010003,0x10000
+HKR,Parameters,OciMemAddr,0x00010003,0x146A8000
+HKR,Parameters,OciMemSize,0x00010003,0x2000
+HKR,Parameters,FirmwarePath,0x00000002,"\??\C:\ProgramData\spacewar-modem\fw\yupik_ipa_fws.elf"
+
+[EpiIpa_Device.NT.Wdf]
+KmdfService = EpiIpa, EpiIpa.Wdf
+
+[EpiIpa.Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) IPA v4.11 Driver Install Disk"
+DeviceDesc   = "Nothing Phone (1) IPA v4.11 Bus Driver (EpiIpa)"
+ServiceName  = "Nothing Phone (1) IPA v4.11 Bus Driver (EpiIpa)"

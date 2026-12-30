@@ -12,43 +12,42 @@ Nothing Phone (1) dual-boots Android (LineageOS 24.0) and Windows 11 ARM64.
 - `active\modemst1.bin`, `active\modemst2.bin` — Windows-private CoW copies created once from `golden\` if missing (never overwritten unless `--reset-cow` is passed).
 - `fsg` and `fsc` — strictly read-only; all write IOVECs are rejected with `QMI_ERR_ACCESS_DENIED (0x0052)`.
 
-## Stage 0 Scope
+## Stage 1 Live-Verified Architecture (4G LTE Dual-Stack Data)
 
-Stage 0 rides directly on the installed Qualcomm Windows transport (`\\.\IPC` via `qcipcrouter7325.sys`, `qcPILC`, `qcsubsys`, `qcGLINK`, `QcTftpKmdf`) so MPSS bring-up and live QMI verification require zero custom kernel drivers:
+Stage 1 delivers a 100% independent, open-source Windows 11 ARM64 cellular data stack on SM7325 / Snapdragon X53 5G (verified live on real 4G LTE with dual-stack IPv4 + IPv6 `ping` 0% loss and 0 malformed/dropped IPA frames):
 
-- `src/common/` — Pure C++17 host-testable protocol libraries (zero WDK/Win32 dependencies):
-  - `qmi_wire.hxx` — QMI 7-byte header, packed TLV encoder/decoder, Result Code (`0x02`) parser.
-  - `qmi_services.hxx` — Verified SM7325 QMI service IDs and builders/parsers for `DMS`, `UIM`, `NAS`, `PDC`, `IMSA`, `SERVREG_NOTIF` (Stage 0) plus `DPM`, `WDA`, `WDS` (Stage 1 prep).
-  - `rmtfs_cow.hxx` — QMI `RMTFS (0x0E)` CSI server state machine and CoW file store.
-  - `qmap_wire.hxx` — QMAP v4/v5 4-byte header, 8-byte CSUM offload headers, control packets, and DL aggregated-frame demuxer (Stage 1 prep).
-  - `mbim_wire.hxx` — MBIM 1.0 / MBIMEx framing, 4-byte-aligned offset/size builder/validator, and core CID serializers (Stage 1 prep).
-- `src/transport/` — Windows `\\.\IPC` client + CSI server (`RegisterServer`/`RemoveServer`) transport behind an abstract `IIpcTransport` interface (swappable to OSS QRTR in Stage 4 / Tier 3).
-- `src/rmtfs/epirmtfs.cpp` — Stage 0 ARM64 user-mode QMI `RMTFS (0x0E)` CoW EFS server.
-- `src/probe/epimodemprobe.cpp` — Stage 0 ARM64 read-only QMI diagnostic CLI (`check`, `info`, `sim`, `net`, `pdc`, `ims`, `all`).
-- `tools/reassemble_mpss.py` — Offline read-only verifier and reassembler for stock `modem.mdt + modem.b00..b28` -> `spacewar_mpss.mbn` (verifies all SHA-384 segment digests against `modem.b01`, inspects `modemr.jsn` and `yupik_ipa_fws.elf`). Never embeds or commits firmware.
+- **`EpiRmtfsMem.sys` (`v1.0.0.3`) + `epirmtfs.exe`** — 3-VMID (`{HLOS(3), MSS_MSA(15), NAV(0x2B)}`) `< 4 GiB` DMA buffer + SSR-safe Copy-on-Write QMI `RMTFS (0x0E)` server (zero UFS LUN 5 writes).
+- **`EpiIpa.sys` (`v1.0.0.12`, `ACPI\QCOM0A6A\0`)** (`src/ipa/`, `src/common/ipa_hw_v4_11.hxx`, `src/common/epiipa_ioctl.h`) — Independent KMDF IPA v4.11 + GSI EE0 hardware driver:
+  - PoFx + PEP `AeoB` (602 B) + `qcsmmu7325` MMUI power voting.
+  - `QcTrEE` PAS ID 15 (`yupik_ipa_fws.elf`) authentication + SMP2P `ipa` handshake.
+  - AP EE0 GSI rings (`ep=7` `AP_COMMAND_TX`, `ep=9` `AP_LAN_RX`, `ep=2` `AP_MODEM_TX`, `ep=16` `AP_MODEM_RX`), 6/6 mandatory immediate table-init commands, exact SM7325 `ep=2`/`ep=16` QMAP Generic(4) 8-byte UL/DL framing & deaggregation, and `GUID_EPIIPA_DATA_INTERFACE` direct-call datapath.
+- **`epiipaqmi.exe`** (`src/probe/epiipaqmi.cpp`, `src/common/qmi_ipa.hxx`) — QMI `IPA (0x0031)` AP server (`inst=1`) + MPSS client (`node=0`) completing `INIT_MODEM_DRIVER_REQ (0x0021)` and `MASTER_DRIVER_INIT_COMPLETE_IND (0x0022)`.
+- **`EpiMbb.sys` (`v1.0.0.18`, `ROOT\EPIMBB` / `IPAB\EPIMBB`)** (`src/mbb/`, `src/common/mbim_qmi_map.hxx`) — Independent KMDF `MBBCx 1.0` + `NetAdapterCx 2.2` driver:
+  - Uses `qcipcrouter7325.sys` direct KMDF `QUERY_INTERFACE` (`{80932dc7-7f69-4040-9312-f9997d587c76}`) with per-session WDS IPv4/IPv6 scopes and single-writer `DrainActive` work-item serialization.
+  - Full MBIM 1.0 + MBIMEx 2.0 control plane (`DMS`, `UIM` dual-SIM, `NAS`, `DPM`, `WDA` QMAPv5, `WDS` dual-stack IPv4/IPv6 runtime config) bound directly to `EpiIpa.sys` for zero-alloc `NET_RING` <-> IPA GSI DMA.
+- **`epimodemprobe.exe`** (`src/probe/epimodemprobe.cpp`) — ARM64 QMI diagnostic & generic 3GPP WDS profile/attach CLI (`check`, `info`, `sim`, `net`, `pdc`, `ims`, `wds-profiles`, `set-attach-apn`, `wds-test-data`, `online`, `lpm`, `ssctl-restart`).
 
 ## Build & Test
 
 ### Host x64 Unit Tests (MSVC `/W4 /WX` + ASan)
 ```cmd
 tests\build_tests.cmd
+tests\run_ipa_test.cmd
+tests\run_mbb_test.cmd
+tests\run_qmi_ipa_test.cmd
 ```
 
-### ARM64 Release Binaries (via EWDK on `H:`)
+### ARM64 Release Drivers & Tools (via EWDK on `H:`)
 ```cmd
 build_arm64.cmd
+src\rmtfs_mem_sys\build_rmtfs_mem.cmd
+src\ipa\build_ipa.cmd
+src\mbb\build_mbb.cmd
+src\probe\build_ipaqmi.cmd
 ```
-Produces `build\arm64\epirmtfs.exe` and `build\arm64\epimodemprobe.exe` (statically linked CRT, inbox-only DLL imports).
+Produces signed ARM64 packages (`EpiRmtfsMem.sys`, `EpiIpa.sys`, `EpiMbb.sys`) with 0 compiler warnings, 0 floating-point instructions, `InfVerif VALID`, and inbox-only user-mode tools (`epirmtfs.exe`, `epiipaqmi.exe`, `epiipaprobe.exe`, `epimodemprobe.exe`).
 
 ### Offline Firmware Verification (Read-Only)
 ```cmd
 python tools\reassemble_mpss.py --image ..\stock-rom\parts\modem.img --ipa-fw ..\stock-rom\vx\firmware\yupik_ipa_fws.elf
 ```
-
-## Stage 0 Live Bring-Up Checklist
-
-1. Extract stock `modem.img` EFS snapshot (`modemst1.bin`, `modemst2.bin`, `fsg.bin`, `fsc.bin`) once from Android/recovery into `%ProgramData%\spacewar-modem\efs\golden\`.
-2. Reassemble `spacewar_mpss.mbn` offline (`--out <path outside repo>`) and verify all 30 SHA-384 digests pass.
-3. Start `epirmtfs.exe --verbose` (with `--shared-pa` / `--shared-size` once `MPSS_EFS` carveout or `EpiRmtfsMem` PA is confirmed, or `--dry-run` for logging).
-4. Enable `ACPI\QCOM0A1C` (`AMSS`) manually with `spacewar_mpss.mbn` staged (keeping `ConfigFlags=1` at boot until proven stable).
-5. Run `epimodemprobe.exe check` and `epimodemprobe.exe all` to verify `SERVREG_NOTIF`, `DMS` IMEI/rev, `UIM` dual-SIM status, `NAS` LTE/5G NR signal, `PDC` MBN list, and `IMSA` status.

@@ -10,6 +10,11 @@
 #define FILE_DEVICE_TRUST_ENV 0x00000056U
 #endif
 
+#ifndef IOCTL_TR_QUERY_SERVICE_INFO
+#define IOCTL_TR_QUERY_SERVICE_INFO \
+    CTL_CODE(FILE_DEVICE_TRUST_ENV, 0x000U, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+
 #ifndef IOCTL_TR_EXECUTE_FUNCTION
 #define IOCTL_TR_EXECUTE_FUNCTION \
     CTL_CODE(FILE_DEVICE_TRUST_ENV, 0x001U, METHOD_BUFFERED, FILE_WRITE_ACCESS)
@@ -29,6 +34,12 @@ static constexpr ULONG kQcTreeMemShareAlloc          = 0UL;
 static constexpr ULONG kQcTreeMemShareFree           = 1UL;
 
 #pragma pack(push, 8)
+struct QCTREE_SERVICE_INFO {
+    ULONG InterfaceVersion;
+    ULONG ServiceMajorVersion;
+    ULONG ServiceMinorVersion;
+};
+
 struct QCTREE_TR_SERVICE_REQUEST {
     ULONG     InterfaceVersion;
     ULONG     ServiceMajorVersion;
@@ -47,6 +58,7 @@ struct QCTREE_TR_SERVICE_RESPONSE {
 };
 #pragma pack(pop)
 
+static_assert(sizeof(QCTREE_SERVICE_INFO) == 0x0C, "TR_SERVICE_INFO ABI");
 static_assert(sizeof(QCTREE_TR_SERVICE_REQUEST) == 0x30, "TR_SERVICE_REQUEST ABI");
 static_assert(sizeof(QCTREE_TR_SERVICE_RESPONSE) == 0x10, "TR_SERVICE_REQUEST_RESPONSE ABI");
 

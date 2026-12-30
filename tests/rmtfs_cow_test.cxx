@@ -195,17 +195,36 @@ EPI_TEST(BoundsOverflowAndAtomicIovecValidation) {
     CHECK(!rc.Ok() && rc.error == qmi::err::kInvalidArg);
     CHECK_EQ(store.Active(rmtfs::PartitionId::ModemSt1)[0], uint8_t(0x33));
 
-    // Handle exhaustion beyond kMaxOpenHandles
-    std::vector<uint32_t> extra_cids;
-    for (size_t i = 1; i < rmtfs::kMaxOpenHandles; ++i) {
-        rc = MustHandle(srv, rmtfs::BuildOpenReq(static_cast<uint16_t>(10 + i), "modemst1"), mv, resp);
+    // Repeated reopen across 32 simulated SSRs without CLOSE must reuse per-partition slots.
+    store.SetGolden(rmtfs::PartitionId::ModemSt2, std::vector<uint8_t>(2048, 0x44));
+    uint32_t last_fs1 = cid;
+    uint32_t last_fs2 = 0;
+    for (int i = 0; i < 32; ++i) {
+        const uint32_t old_fs1 = last_fs1;
+        rc = MustHandle(srv, rmtfs::BuildOpenReq(static_cast<uint16_t>(20 + i * 2), "/boot/modem_fs1"), mv, resp);
         CHECK(rc.Ok());
-        uint32_t c = 0;
-        CHECK(mv.FindTlv(0x10) && mv.FindTlv(0x10)->AsU32(c));
-        extra_cids.push_back(c);
+        CHECK(mv.FindTlv(0x10) && mv.FindTlv(0x10)->AsU32(last_fs1) && last_fs1 > old_fs1);
+
+        // Previous caller_id for modemst1 is invalidated after replacement.
+        rc = MustHandle(srv, rmtfs::BuildRwIovecReq(static_cast<uint16_t>(200 + i), old_fs1, rmtfs::kDirRead, {{0, 0, 1}}, 0), mv, resp);
+        CHECK(!rc.Ok() && rc.error == qmi::err::kInvalidHandle);
+
+        const uint32_t old_fs2 = last_fs2;
+        rc = MustHandle(srv, rmtfs::BuildOpenReq(static_cast<uint16_t>(21 + i * 2), "/boot/modem_fs2"), mv, resp);
+        CHECK(rc.Ok());
+        CHECK(mv.FindTlv(0x10) && mv.FindTlv(0x10)->AsU32(last_fs2) && last_fs2 > old_fs2);
+
+        CHECK_EQ(srv.ActiveHandleCount(), size_t(2));
     }
-    rc = MustHandle(srv, rmtfs::BuildOpenReq(99, "modemst1"), mv, resp);
-    CHECK(!rc.Ok() && rc.error == qmi::err::kNoMemory);
+    // Latest handles remain fully usable for read/write.
+    rc = MustHandle(srv, rmtfs::BuildRwIovecReq(300, last_fs1, rmtfs::kDirRead, {{0, 0, 1}}, 0), mv, resp);
+    CHECK(rc.Ok());
+    CHECK_EQ(shm.Raw()[0], uint8_t(0x33));
+    std::memset(shm.Raw().data(), 0x88, 512);
+    rc = MustHandle(srv, rmtfs::BuildRwIovecReq(301, last_fs2, rmtfs::kDirWrite, {{0, 0, 1}}, 1), mv, resp);
+    CHECK(rc.Ok());
+    CHECK_EQ(store.Active(rmtfs::PartitionId::ModemSt2)[0], uint8_t(0x88));
+    CHECK_EQ(store.Golden(rmtfs::PartitionId::ModemSt2)[0], uint8_t(0x44));
 }
 
 EPI_TEST(FilesystemCowFileStoreIsolation) {

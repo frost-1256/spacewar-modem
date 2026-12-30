@@ -120,8 +120,13 @@ constexpr uint16_t kWdaGetDataFormat = 0x0021;
 constexpr uint16_t kWdsStartNetworkInterface = 0x0020;
 constexpr uint16_t kWdsStopNetworkInterface = 0x0021;
 constexpr uint16_t kWdsGetPktSrvcStatus = 0x0022;
+constexpr uint16_t kWdsModifyProfileSettings = 0x0028;
+constexpr uint16_t kWdsGetProfileList = 0x002A;
+constexpr uint16_t kWdsGetProfileSettings = 0x002B;
 constexpr uint16_t kWdsGetRuntimeSettings = 0x002D;
 constexpr uint16_t kWdsSetClientIpFamilyPref = 0x004D;
+constexpr uint16_t kWdsSetLteAttachPdnList = 0x0093;
+constexpr uint16_t kWdsGetLteAttachPdnList = 0x0094;
 constexpr uint16_t kWdsBindMuxDataPort = 0x00A2;
 }  // namespace msg
 
@@ -354,10 +359,12 @@ inline bool ParseUimSlotsStatusResp(const MessageView& m, ResultCode& rc, std::v
     const uint8_t num_slots = p[0];
     size_t pos = 1;
     for (uint8_t i = 0; i < num_slots; ++i) {
-        if (end - pos < 4) return false;
+        if (end - pos < 10) return false;
         UimSlotInfo s{};
-        s.physical_card_status = p[pos++];
-        s.physical_slot_status = p[pos++];
+        s.physical_card_status = static_cast<uint8_t>(LoadU32(p + pos));
+        pos += 4;
+        s.physical_slot_status = static_cast<uint8_t>(LoadU32(p + pos));
+        pos += 4;
         s.logical_slot = p[pos++];
         const uint8_t iccid_len = p[pos++];
         if (end - pos < iccid_len) return false;
@@ -716,13 +723,19 @@ inline bool ParseServregQueryStateResp(const MessageView& m, ResultCode& rc, uin
 // ============================================================================
 // Stage 1 Prep: DPM (0x2F), WDA (0x1A), WDS (0x01)
 // ============================================================================
-constexpr uint32_t kEpTypeEmbedded = 0x02;  // Embedded IPA / HSIC endpoint
+// Binary-verified from Nothing Phone (1) stock libdsutils.so::ds_get_epid @ 0x11cc8 ("rmnet_ipa"):
+//   DATA_EP_TYPE_EMBEDDED = 0x04, epid/iface_id = 0x01.
+// (0x02 is DATA_EP_TYPE_HSUSB, 0x03 is PCIE, 0x05 is BAM_DMUX.)
+constexpr uint32_t kEpTypeEmbedded = 0x04;
+constexpr uint32_t kDefaultIfaceId = 0x01;
+constexpr uint32_t kDefaultConsumerPipe = 2;   // AP_MODEM_TX (IPA_CLIENT_APPS_LAN_WAN_PROD)
+constexpr uint32_t kDefaultProducerPipe = 16;  // AP_MODEM_RX (IPA_CLIENT_APPS_WAN_CONS)
 
 struct DpmHwDataPort {
     uint32_t ep_type = kEpTypeEmbedded;
-    uint32_t iface_id = 1;
-    uint32_t rx_id = 0;  // consumer pipe
-    uint32_t tx_id = 0;  // producer pipe
+    uint32_t iface_id = kDefaultIfaceId;
+    uint32_t rx_id = kDefaultConsumerPipe;  // consumer pipe
+    uint32_t tx_id = kDefaultProducerPipe;  // producer pipe
 };
 
 inline std::vector<uint8_t> BuildDpmOpenPortReq(uint16_t txn_id, const std::vector<DpmHwDataPort>& hw_ports) {
@@ -745,18 +758,25 @@ inline std::vector<uint8_t> BuildDpmOpenPortReq(uint16_t txn_id, const std::vect
 constexpr uint32_t kWdaLinkProto802_3 = 0x01;
 constexpr uint32_t kWdaLinkProtoRawIp = 0x02;
 constexpr uint32_t kWdaAggQmap = 0x05;
-constexpr uint32_t kWdaAggQmapV4 = 0x07;
-constexpr uint32_t kWdaAggQmapV5 = 0x08;
+constexpr uint32_t kWdaAggQmapV4 = 0x08;
+constexpr uint32_t kWdaAggQmapV5 = 0x09;
+
+constexpr uint32_t kDefaultDlMaxDatagrams = 16;   // Matches EpiIpa ep=16 pkt_limit=16
+constexpr uint32_t kDefaultDlMaxSize = 15360;     // Matches EpiIpa ep=16 aggr_byte_limit=15 KiB
+constexpr uint32_t kDefaultUlMaxDatagrams = 1;    // Matches EpiIpa ep=2 kIpaEpAggrDisable
+constexpr uint32_t kDefaultUlMaxSize = 2048;
 
 struct WdaDataFormat {
     uint8_t qos_format = 0;
     uint32_t link_protocol = kWdaLinkProtoRawIp;
     uint32_t ul_agg_protocol = kWdaAggQmapV5;
     uint32_t dl_agg_protocol = kWdaAggQmapV5;
-    uint32_t dl_max_datagrams = 32;
-    uint32_t dl_max_size = 16384;
+    uint32_t dl_max_datagrams = kDefaultDlMaxDatagrams;
+    uint32_t dl_max_size = kDefaultDlMaxSize;
+    uint32_t ul_max_datagrams = kDefaultUlMaxDatagrams;
+    uint32_t ul_max_size = kDefaultUlMaxSize;
     uint32_t ep_type = kEpTypeEmbedded;
-    uint32_t ep_iface_id = 1;
+    uint32_t ep_iface_id = kDefaultIfaceId;
 };
 
 inline std::vector<uint8_t> BuildWdaSetDataFormatReq(uint16_t txn_id, const WdaDataFormat& fmt) {
@@ -771,6 +791,8 @@ inline std::vector<uint8_t> BuildWdaSetDataFormatReq(uint16_t txn_id, const WdaD
     StoreU32(ep, fmt.ep_type);
     StoreU32(ep + 4, fmt.ep_iface_id);
     b.AddTlv(0x17, ep, sizeof(ep));
+    b.AddU32(0x1B, fmt.ul_max_datagrams);
+    b.AddU32(0x1C, fmt.ul_max_size);
     return b.Finish();
 }
 
@@ -784,6 +806,8 @@ inline bool ParseWdaDataFormatResp(const MessageView& m, ResultCode& rc, WdaData
     if (const auto* t = m.FindTlv(0x13)) t->AsU32(out.dl_agg_protocol);
     if (const auto* t = m.FindTlv(0x15)) t->AsU32(out.dl_max_datagrams);
     if (const auto* t = m.FindTlv(0x16)) t->AsU32(out.dl_max_size);
+    if (const auto* t = m.FindTlv(0x1B)) t->AsU32(out.ul_max_datagrams);
+    if (const auto* t = m.FindTlv(0x1C)) t->AsU32(out.ul_max_size);
     return true;
 }
 
@@ -803,9 +827,168 @@ inline std::vector<uint8_t> BuildWdsSetIpFamilyReq(uint16_t txn_id, uint8_t ip_f
     return MessageBuilder(kFlagRequest, txn_id, msg::kWdsSetClientIpFamilyPref).AddU8(0x01, ip_family).Finish();
 }
 
-inline std::vector<uint8_t> BuildWdsStartNetworkReq(uint16_t txn_id, const std::string& apn, uint8_t ip_family = 4) {
+constexpr uint8_t kWdsProfileType3gpp = 0;
+constexpr uint8_t kWdsProfileType3gpp2 = 1;
+
+constexpr uint8_t kWdsPdpTypeIpv4 = 0;
+constexpr uint8_t kWdsPdpTypePpp = 1;
+constexpr uint8_t kWdsPdpTypeIpv6 = 2;
+constexpr uint8_t kWdsPdpTypeIpv4v6 = 3;
+
+constexpr uint8_t kWdsAuthNone = 0;
+constexpr uint8_t kWdsAuthPap = 1;
+constexpr uint8_t kWdsAuthChap = 2;
+constexpr uint8_t kWdsAuthBoth = 3;
+
+inline const char* WdsPdpTypeName(uint8_t pdp) {
+    switch (pdp) {
+        case kWdsPdpTypeIpv4: return "IPv4";
+        case kWdsPdpTypePpp: return "PPP";
+        case kWdsPdpTypeIpv6: return "IPv6";
+        case kWdsPdpTypeIpv4v6: return "IPv4v6";
+        default: return "UNKNOWN";
+    }
+}
+
+inline const char* WdsAuthPrefName(uint8_t auth) {
+    switch (auth & 0x03u) {
+        case kWdsAuthNone: return "NONE";
+        case kWdsAuthPap: return "PAP";
+        case kWdsAuthChap: return "CHAP";
+        case kWdsAuthBoth: return "PAP|CHAP";
+        default: return "UNKNOWN";
+    }
+}
+
+struct WdsProfileEntry {
+    uint8_t profile_type = 0;
+    uint8_t profile_index = 0;
+    std::string profile_name;
+};
+
+inline std::vector<uint8_t> BuildWdsGetProfileListReq(uint16_t txn_id, uint8_t profile_type = kWdsProfileType3gpp) {
+    return MessageBuilder(kFlagRequest, txn_id, msg::kWdsGetProfileList).AddU8(0x10, profile_type).Finish();
+}
+
+inline bool ParseWdsGetProfileListResp(const MessageView& m, ResultCode& rc, std::vector<WdsProfileEntry>& out) {
+    out.clear();
+    if (!ParseResultCode(m, rc)) return false;
+    if (!rc.Ok()) return true;
+    const auto* t = m.FindTlv(0x01);
+    if (!t || t->length < 1) return false;
+    const uint8_t count = t->data[0];
+    size_t pos = 1;
+    for (uint8_t i = 0; i < count; ++i) {
+        if (t->length - pos < 3) return false;
+        WdsProfileEntry e{};
+        e.profile_type = t->data[pos++];
+        e.profile_index = t->data[pos++];
+        const uint8_t name_len = t->data[pos++];
+        if (t->length - pos < name_len) return false;
+        e.profile_name.assign(reinterpret_cast<const char*>(t->data + pos), name_len);
+        pos += name_len;
+        out.push_back(std::move(e));
+    }
+    return true;
+}
+
+struct WdsProfileSettings {
+    std::string profile_name;
+    bool has_pdp_type = false;
+    uint8_t pdp_type = 0;
+    std::string apn;
+    std::string username;
+    std::string password;
+    bool has_auth = false;
+    uint8_t auth_pref = 0;
+};
+
+inline std::vector<uint8_t> BuildWdsGetProfileSettingsReq(uint16_t txn_id, uint8_t profile_index,
+                                                          uint8_t profile_type = kWdsProfileType3gpp) {
+    const uint8_t id[2] = {profile_type, profile_index};
+    return MessageBuilder(kFlagRequest, txn_id, msg::kWdsGetProfileSettings).AddTlv(0x01, id, sizeof(id)).Finish();
+}
+
+inline bool ParseWdsGetProfileSettingsResp(const MessageView& m, ResultCode& rc, WdsProfileSettings& out) {
+    out = WdsProfileSettings{};
+    if (!ParseResultCode(m, rc)) return false;
+    if (!rc.Ok()) return true;
+    if (const auto* t = m.FindTlv(0x10)) out.profile_name = t->AsString();
+    if (const auto* t = m.FindTlv(0x11); t && t->AsU8(out.pdp_type)) out.has_pdp_type = true;
+    if (const auto* t = m.FindTlv(0x14)) out.apn = t->AsString();
+    if (const auto* t = m.FindTlv(0x1B)) out.username = t->AsString();
+    if (const auto* t = m.FindTlv(0x1C)) out.password = t->AsString();
+    if (const auto* t = m.FindTlv(0x1D); t && t->AsU8(out.auth_pref)) out.has_auth = true;
+    return true;
+}
+
+inline std::vector<uint8_t> BuildWdsModifyProfileSettingsReq(uint16_t txn_id, uint8_t profile_index,
+                                                             const std::string& apn, uint8_t pdp_type,
+                                                             uint8_t auth_pref, const std::string& username,
+                                                             const std::string& password,
+                                                             uint8_t profile_type = kWdsProfileType3gpp) {
+    MessageBuilder b(kFlagRequest, txn_id, msg::kWdsModifyProfileSettings);
+    const uint8_t id[2] = {profile_type, profile_index};
+    b.AddTlv(0x01, id, sizeof(id));
+    b.AddU8(0x11, pdp_type);
+    b.AddString(0x14, apn, false);
+    b.AddString(0x1B, username, false);
+    b.AddString(0x1C, password, false);
+    b.AddU8(0x1D, auth_pref);
+    return b.Finish();
+}
+
+struct WdsLteAttachPdnList {
+    std::vector<uint16_t> current;
+    std::vector<uint16_t> pending;
+};
+
+inline bool ParseWdsGetLteAttachPdnListResp(const MessageView& m, ResultCode& rc, WdsLteAttachPdnList& out) {
+    out = WdsLteAttachPdnList{};
+    if (!ParseResultCode(m, rc)) return false;
+    if (!rc.Ok()) return true;
+    auto parse_u16_list = [](const TlvView* t, std::vector<uint16_t>& dst) -> bool {
+        if (!t || t->length < 1) return false;
+        const uint8_t n = t->data[0];
+        if (t->length < 1 + static_cast<size_t>(n) * 2u) return false;
+        for (uint8_t i = 0; i < n; ++i) {
+            dst.push_back(LoadU16(t->data + 1 + static_cast<size_t>(i) * 2u));
+        }
+        return true;
+    };
+    if (const auto* t = m.FindTlv(0x10)) {
+        if (!parse_u16_list(t, out.current)) return false;
+    }
+    if (const auto* t = m.FindTlv(0x11)) {
+        if (!parse_u16_list(t, out.pending)) return false;
+    }
+    return true;
+}
+
+inline std::vector<uint8_t> BuildWdsSetLteAttachPdnListReq(uint16_t txn_id,
+                                                           const std::vector<uint16_t>& profile_ids,
+                                                           uint8_t action = 1) {
+    MessageBuilder b(kFlagRequest, txn_id, msg::kWdsSetLteAttachPdnList);
+    std::vector<uint8_t> buf(1 + profile_ids.size() * 2u, 0);
+    buf[0] = static_cast<uint8_t>(profile_ids.size());
+    for (size_t i = 0; i < profile_ids.size(); ++i) {
+        StoreU16(buf.data() + 1 + i * 2u, profile_ids[i]);
+    }
+    b.AddTlv(0x01, buf);
+    if (action != 0) b.AddU8(0x10, action);  // 1=NONE, 2=DETACH_OR_PDN_DISCONNECT
+    return b.Finish();
+}
+
+inline std::vector<uint8_t> BuildWdsStartNetworkReq(uint16_t txn_id, const std::string& apn, uint8_t ip_family = 4,
+                                                    uint8_t auth_pref = 0, const std::string& username = {},
+                                                    const std::string& password = {}) {
     MessageBuilder b(kFlagRequest, txn_id, msg::kWdsStartNetworkInterface);
     if (!apn.empty()) b.AddString(0x14, apn, false);
+    if (auth_pref != 0 || !username.empty() || !password.empty()) {
+        b.AddU8(0x16, auth_pref);
+        if (!username.empty()) b.AddString(0x17, username, false);
+        if (!password.empty()) b.AddString(0x18, password, false);
+    }
     b.AddU8(0x19, ip_family);
     return b.Finish();
 }

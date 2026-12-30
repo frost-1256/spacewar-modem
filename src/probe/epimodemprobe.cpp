@@ -28,25 +28,49 @@ struct CliOptions {
     std::string command;
     uint32_t timeout_ms = 3000;
     bool verbose = false;
+    std::string apn;
+    std::string user;
+    std::string pass;
+    std::string auth = "none";  // none|pap|chap|both
+    std::string pdp = "ipv4v6"; // ipv4|ipv6|ipv4v6
+    uint8_t profile = 1;
+    bool reattach = false;
+    uint8_t mux_id = 0x81;
+    uint32_t ep_type = qmi::kEpTypeEmbedded;
+    uint32_t iface_id = qmi::kDefaultIfaceId;
+    uint32_t rx_pipe = qmi::kDefaultConsumerPipe;
+    uint32_t tx_pipe = qmi::kDefaultProducerPipe;
+    uint32_t hold_sec = 0;
+    bool stop_after = false;
 };
 
 void PrintUsage() {
     std::printf(
-        "epimodemprobe - Stage 0 Read-Only QMI Modem Probe for spacewar (SM7325)\n"
+        "epimodemprobe - QMI Modem Probe & WDS Config Tool for spacewar (SM7325)\n"
         "\n"
-        "Usage: epimodemprobe <command> [--timeout <ms>] [--verbose]\n"
+        "Usage: epimodemprobe <command> [options]\n"
         "Commands:\n"
-        "  check   Scan all verified SM7325 QMI services on \\\\.\\IPC + SERVREG_NOTIF modem root_pd\n"
-        "  info    Query DMS (IMEI/MEID, revision, SW version, operating mode, MSISDN)\n"
-        "  sim     Query UIM (card status, dual-SIM slot status, ICCID/IMSI)\n"
-        "  net     Query NAS (serving system, PLMN, LTE & 5G NR RSRP/RSRQ/SINR)\n"
-        "  pdc     Query PDC (selected & listed carrier MBN configs)\n"
-        "  ims     Query IMSA (IMS registration & VoLTE/SMSoIP/VT service status)\n"
-        "  all     Run all read-only probes sequentially\n"
+        "  check          Scan all verified SM7325 QMI services on \\\\.\\IPC + SERVREG_NOTIF modem root_pd\n"
+        "  info           Query DMS (IMEI/MEID, revision, SW version, operating mode, MSISDN)\n"
+        "  sim            Query UIM (card status, dual-SIM slot status, ICCID/IMSI)\n"
+        "  net            Query NAS (serving system, PLMN, LTE & 5G NR RSRP/RSRQ/SINR)\n"
+        "  pdc            Query PDC (selected & listed carrier MBN configs)\n"
+        "  ims            Query IMSA (IMS registration & VoLTE/SMSoIP/VT service status)\n"
+        "  all            Run all read-only probes sequentially\n"
         "  scan-all       Brute-scan QMI service IDs 0x0001..0x0060 & 0x0300..0x0310 (ver 0..2)\n"
         "  ssctl-restart  Send QMI_SSCTL_RESTART_REQ (0x0020) to MPSS (node=0) for clean SSR\n"
         "  online         Send QMI_DMS_SET_OPERATING_MODE(ONLINE=0)\n"
-        "  lpm            Send QMI_DMS_SET_OPERATING_MODE(LOW_POWER=1)\n");
+        "  lpm            Send QMI_DMS_SET_OPERATING_MODE(LOW_POWER=1)\n"
+        "  wds-profiles   List 3GPP WDS profiles, LTE attach PDN list, and settings for profiles 1..4\n"
+        "  set-attach-apn Modify 3GPP WDS profile & LTE attach PDN list (no hardcoded APNs)\n"
+        "                 Options: --apn <apn> [--profile <1>] [--user <u>] [--pass <p>]\n"
+        "                          [--auth none|pap|chap|both] [--pdp ipv4|ipv6|ipv4v6] [--reattach]\n"
+        "  wds-test-data  Run DPM_OPEN_PORT -> WDA_SET_DATA_FORMAT(QMAPv5) -> WDS_BIND_MUX ->\n"
+        "                 WDS_START_NETWORK_INTERFACE -> WDS_GET_RUNTIME_SETTINGS\n"
+        "                 Options: --apn <apn> [--user <u>] [--pass <p>] [--auth none|pap|chap|both]\n"
+        "                          [--pdp ipv4|ipv6|ipv4v6] [--mux <0x81>] [--ep-type <4>]\n"
+        "                          [--iface-id <1>] [--rx-pipe <2>] [--tx-pipe <16>] [--hold <sec>] [--stop]\n"
+        "Global options: [--timeout <ms>] [--verbose]\n");
 }
 
 void PrintHex(const char* tag, const std::vector<uint8_t>& buf) {
@@ -470,6 +494,76 @@ void RunSsctlRestart(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOpt
     }
 }
 
+void RunDiagRf(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== RF / Thermal / NAS / DMS / UIM Deep Diag ===\n");
+    CliOptions vopt = opt;
+    vopt.verbose = true;
+
+    auto probeMsg = [&](uint32_t svc_id, uint32_t ver, const char* svc_name, uint16_t msg_id, const char* msg_name) {
+        std::vector<ipcr::RouterService> found;
+        if (port.FindServices(svc_id, ver, found) != ipcr::TransportStatus::Ok || found.empty()) {
+            std::printf("  %s (0x%04X): absent\n", svc_name, svc_id);
+            return;
+        }
+        ipcr::RouterService target = found[0];
+        for (const auto& s : found) {
+            if (s.addr.node == 0) { target = s; break; }
+        }
+        std::printf("  %s.%s (node=%u port=%u msg=0x%04X):\n", svc_name, msg_name, target.addr.node, target.addr.port, msg_id);
+        qmi::MessageView mv;
+        std::vector<uint8_t> raw;
+        if (DoQmi(cli, target.addr, qmi::BuildEmptyReq(cli.NextTxnId(), msg_id), mv, raw, vopt)) {
+            qmi::ResultCode rc{};
+            if (qmi::ParseResultCode(mv, rc)) {
+                std::printf("    rc=%u err=%s (0x%04X) tlvs=%zu\n", rc.result, qmi::ErrorName(rc.error), rc.error, mv.tlvs.size());
+                for (const auto& t : mv.tlvs) {
+                    if (t.type == 0x02) continue;
+                    std::printf("    TLV 0x%02X (%u B):", t.type, t.length);
+                    const uint16_t lim = t.length < 32 ? t.length : 32;
+                    for (uint16_t k = 0; k < lim; ++k) std::printf(" %02X", t.data[k]);
+                    std::printf("\n");
+                }
+            }
+        }
+    };
+
+    probeMsg(0x0018, 1, "TMD", 0x0020, "GET_MITIGATION_DEVICE_LIST");
+    {
+        std::vector<ipcr::RouterService> found;
+        if (port.FindServices(0x0018, 1, found) == ipcr::TransportStatus::Ok) {
+            for (const auto& s : found) {
+                if (s.addr.node != 0) continue;
+                const char* devs[] = {"modem", "pa", "pa_fr1", "modem_proc", "cpuv_restriction_cold"};
+                for (const char* d : devs) {
+                    const size_t n = std::strlen(d);
+                    std::vector<uint8_t> val(1 + n);
+                    val[0] = static_cast<uint8_t>(n);
+                    std::memcpy(val.data() + 1, d, n);
+                    auto req = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), 0x0022).AddTlv(0x01, val).Finish();
+                    qmi::MessageView mv;
+                    std::vector<uint8_t> raw;
+                    CliOptions qopt = opt;
+                    if (DoQmi(cli, s.addr, req, mv, raw, qopt)) {
+                        uint8_t cur = 0xFF, reqv = 0xFF;
+                        if (const auto* t = mv.FindTlv(0x10)) t->AsU8(cur);
+                        if (const auto* t = mv.FindTlv(0x11)) t->AsU8(reqv);
+                        std::printf("  TMD[%s]: current=%u requested=%u\n", d, cur, reqv);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    probeMsg(0x0002, 1, "DMS", 0x0020, "GET_DEVICE_CAP");
+    probeMsg(0x0002, 1, "DMS", 0x0026, "GET_POWER_STATE");
+    probeMsg(0x0002, 1, "DMS", 0x002D, "GET_OPERATING_MODE");
+    probeMsg(0x0003, 1, "NAS", 0x0025, "GET_HOME_NETWORK");
+    probeMsg(0x0003, 1, "NAS", 0x0031, "GET_RF_BAND_INFO");
+    probeMsg(0x0003, 1, "NAS", 0x0034, "GET_SYS_SEL_PREF");
+    probeMsg(0x0003, 1, "NAS", 0x004D, "GET_SYS_INFO");
+    probeMsg(0x000B, 1, "UIM", 0x0047, "GET_SLOTS_STATUS");
+}
+
 void RunSetOperatingMode(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt, uint8_t target_mode) {
     std::printf("=== DMS Set Operating Mode -> %s (%u) ===\n", qmi::DmsOperatingModeName(target_mode), target_mode);
     ipcr::RouterService svc{};
@@ -489,29 +583,413 @@ void RunSetOperatingMode(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const Cl
     }
 }
 
+bool ParseAuthPref(const std::string& s, uint8_t& out) {
+    if (s == "none") { out = qmi::kWdsAuthNone; return true; }
+    if (s == "pap") { out = qmi::kWdsAuthPap; return true; }
+    if (s == "chap") { out = qmi::kWdsAuthChap; return true; }
+    if (s == "both") { out = qmi::kWdsAuthBoth; return true; }
+    return false;
+}
+
+bool ParsePdpType(const std::string& s, uint8_t& out) {
+    if (s == "ipv4") { out = qmi::kWdsPdpTypeIpv4; return true; }
+    if (s == "ipv6") { out = qmi::kWdsPdpTypeIpv6; return true; }
+    if (s == "ipv4v6") { out = qmi::kWdsPdpTypeIpv4v6; return true; }
+    return false;
+}
+
+std::string FormatIpv4HostOrder(uint32_t ip) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                  (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu, ip & 0xFFu);
+    return buf;
+}
+
+std::string FormatIpv6(const std::array<uint8_t, 16>& a) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%x:%x:%x:%x:%x:%x:%x:%x",
+                  (static_cast<unsigned>(a[0]) << 8) | a[1], (static_cast<unsigned>(a[2]) << 8) | a[3],
+                  (static_cast<unsigned>(a[4]) << 8) | a[5], (static_cast<unsigned>(a[6]) << 8) | a[7],
+                  (static_cast<unsigned>(a[8]) << 8) | a[9], (static_cast<unsigned>(a[10]) << 8) | a[11],
+                  (static_cast<unsigned>(a[12]) << 8) | a[13], (static_cast<unsigned>(a[14]) << 8) | a[15]);
+    return buf;
+}
+
+void PrintProfileSettings(ipcr::QmiClient& cli, const ipcr::RouterAddress& wds_addr, uint8_t idx,
+                          const CliOptions& opt) {
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (!DoQmi(cli, wds_addr, qmi::BuildWdsGetProfileSettingsReq(cli.NextTxnId(), idx), mv, raw, opt)) {
+        return;
+    }
+    qmi::WdsProfileSettings ps{};
+    if (!qmi::ParseWdsGetProfileSettingsResp(mv, rc, ps) || !rc.Ok()) {
+        std::printf("  Profile[%u]: error=%s (0x%04X)\n", idx, qmi::ErrorName(rc.error), rc.error);
+        return;
+    }
+    std::printf("  Profile[%u]: name='%s' apn='%s' pdp=%s(%u) auth=%s(%u) user='%s' pass=%s\n",
+                idx, ps.profile_name.c_str(), ps.apn.c_str(),
+                ps.has_pdp_type ? qmi::WdsPdpTypeName(ps.pdp_type) : "<unset>", ps.pdp_type,
+                ps.has_auth ? qmi::WdsAuthPrefName(ps.auth_pref) : "<unset>", ps.auth_pref,
+                ps.username.c_str(), ps.password.empty() ? "<empty>" : "<set>");
+}
+
+void RunWdsProfiles(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== WDS 3GPP Profiles & LTE Attach PDN List ===\n");
+    ipcr::RouterService svc{};
+    if (!FindFirstService(port, qmi::svc::kWds, 1, svc)) {
+        std::printf("  WDS (0x0001) not found.\n");
+        return;
+    }
+    std::printf("  WDS @ node=%u port=%u\n", svc.addr.node, svc.addr.port);
+
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+
+    std::vector<qmi::WdsProfileEntry> entries;
+    if (DoQmi(cli, svc.addr, qmi::BuildWdsGetProfileListReq(cli.NextTxnId(), qmi::kWdsProfileType3gpp), mv, raw, opt)) {
+        if (qmi::ParseWdsGetProfileListResp(mv, rc, entries) && rc.Ok()) {
+            std::printf("  Profile List (%zu entries):\n", entries.size());
+            for (const auto& e : entries) {
+                std::printf("    type=%u idx=%u name='%s'\n", e.profile_type, e.profile_index, e.profile_name.c_str());
+            }
+        } else {
+            std::printf("  GET_PROFILE_LIST error: %s (0x%04X)\n", qmi::ErrorName(rc.error), rc.error);
+        }
+    }
+
+    if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kWdsGetLteAttachPdnList), mv, raw, opt)) {
+        qmi::WdsLteAttachPdnList plist{};
+        if (qmi::ParseWdsGetLteAttachPdnListResp(mv, rc, plist) && rc.Ok()) {
+            std::printf("  LTE Attach PDN List (current):");
+            if (plist.current.empty()) std::printf(" <empty>");
+            for (uint16_t id : plist.current) std::printf(" %u", id);
+            std::printf("\n");
+            if (!plist.pending.empty()) {
+                std::printf("  LTE Attach PDN List (pending):");
+                for (uint16_t id : plist.pending) std::printf(" %u", id);
+                std::printf("\n");
+            }
+        } else {
+            std::printf("  GET_LTE_ATTACH_PDN_LIST error: %s (0x%04X)\n", qmi::ErrorName(rc.error), rc.error);
+        }
+    }
+
+    std::printf("  Profile Settings (1..4):\n");
+    for (uint8_t idx = 1; idx <= 4; ++idx) {
+        PrintProfileSettings(cli, svc.addr, idx, opt);
+    }
+}
+
+void RunSetAttachApn(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== WDS Set Attach APN (profile=%u) ===\n", opt.profile);
+    uint8_t auth_pref = 0;
+    uint8_t pdp_type = 0;
+    if (!ParseAuthPref(opt.auth, auth_pref) || !ParsePdpType(opt.pdp, pdp_type)) {
+        std::printf("  [!] Invalid --auth or --pdp value.\n");
+        return;
+    }
+
+    ipcr::RouterService svc{};
+    if (!FindFirstService(port, qmi::svc::kWds, 1, svc)) {
+        std::printf("  WDS (0x0001) not found.\n");
+        return;
+    }
+    std::printf("  WDS @ node=%u port=%u -> apn='%s' pdp=%s(%u) auth=%s(%u) user='%s' pass=(%zu chars)\n",
+                svc.addr.node, svc.addr.port, opt.apn.c_str(), qmi::WdsPdpTypeName(pdp_type), pdp_type,
+                qmi::WdsAuthPrefName(auth_pref), auth_pref, opt.user.c_str(), opt.pass.size());
+
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    const auto mod_req = qmi::BuildWdsModifyProfileSettingsReq(
+        cli.NextTxnId(), opt.profile, opt.apn, pdp_type, auth_pref, opt.user, opt.pass, qmi::kWdsProfileType3gpp);
+    if (DoQmi(cli, svc.addr, mod_req, mv, raw, opt)) {
+        if (qmi::ParseResultCode(mv, rc)) {
+            std::printf("  MODIFY_PROFILE_SETTINGS result=%u error=%s (0x%04X)\n",
+                        rc.result, qmi::ErrorName(rc.error), rc.error);
+        }
+    }
+
+    // Best-effort: ensure profile index is present in LTE Attach PDN list.
+    std::vector<uint16_t> ids;
+    if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kWdsGetLteAttachPdnList), mv, raw, opt)) {
+        qmi::WdsLteAttachPdnList plist{};
+        if (qmi::ParseWdsGetLteAttachPdnListResp(mv, rc, plist) && rc.Ok()) {
+            ids = plist.current;
+        }
+    }
+    bool present = false;
+    for (uint16_t id : ids) {
+        if (id == opt.profile) present = true;
+    }
+    if (!present) ids.insert(ids.begin(), static_cast<uint16_t>(opt.profile));
+
+    const auto set_req = qmi::BuildWdsSetLteAttachPdnListReq(cli.NextTxnId(), ids, 1);
+    if (DoQmi(cli, svc.addr, set_req, mv, raw, opt)) {
+        if (qmi::ParseResultCode(mv, rc)) {
+            std::printf("  SET_LTE_ATTACH_PDN_LIST result=%u error=%s (0x%04X)\n",
+                        rc.result, qmi::ErrorName(rc.error), rc.error);
+        }
+    }
+
+    if (opt.reattach) {
+        std::printf("  --reattach: cycling DMS LPM (1) -> ONLINE (0)...\n");
+        RunSetOperatingMode(port, cli, opt, 1);
+        Sleep(1000);
+        RunSetOperatingMode(port, cli, opt, 0);
+    }
+}
+
+void PrintStartNetworkError(const qmi::MessageView& mv) {
+    uint16_t cer = 0;
+    if (const auto* t = mv.FindTlv(0x10); t && t->AsU16(cer)) {
+        std::printf("    call_end_reason=%u (0x%04X)\n", cer, cer);
+    }
+    if (const auto* t = mv.FindTlv(0x11); t && t->length >= 4) {
+        const uint16_t vtype = qmi::LoadU16(t->data);
+        const uint16_t vcode = qmi::LoadU16(t->data + 2);
+        std::printf("    verbose_call_end_reason type=%u reason=%u (0x%04X)\n", vtype, vcode, vcode);
+    }
+}
+
+bool StartAndPrintWdsFamily(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, uint8_t ip_family,
+                            uint8_t auth_pref, const CliOptions& opt, uint32_t& out_handle,
+                            ipcr::RouterAddress& out_wds_addr) {
+    out_handle = 0;
+    ipcr::RouterService wds{};
+    if (!FindFirstService(port, qmi::svc::kWds, 1, wds)) {
+        std::printf("  [IPv%u] WDS (0x0001) not found.\n", ip_family);
+        return false;
+    }
+    out_wds_addr = wds.addr;
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+
+    const auto bind_req = qmi::BuildWdsBindMuxDataPortReq(
+        cli.NextTxnId(), opt.ep_type, opt.iface_id, opt.mux_id, 1);
+    if (!DoQmi(cli, wds.addr, bind_req, mv, raw, opt) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+        std::printf("  [IPv%u] WDS_BIND_MUX_DATA_PORT failed: result=%u error=%s (0x%04X)\n",
+                    ip_family, rc.result, qmi::ErrorName(rc.error), rc.error);
+        return false;
+    }
+    std::printf("  [IPv%u] WDS_BIND_MUX_DATA_PORT OK (ep_type=%u iface_id=%u mux=0x%02X)\n",
+                ip_family, opt.ep_type, opt.iface_id, opt.mux_id);
+
+    if (!DoQmi(cli, wds.addr, qmi::BuildWdsSetIpFamilyReq(cli.NextTxnId(), ip_family), mv, raw, opt) ||
+        !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+        std::printf("  [IPv%u] WDS_SET_CLIENT_IP_FAMILY_PREF failed: result=%u error=%s (0x%04X)\n",
+                    ip_family, rc.result, qmi::ErrorName(rc.error), rc.error);
+        return false;
+    }
+
+    const auto start_req = qmi::BuildWdsStartNetworkReq(
+        cli.NextTxnId(), opt.apn, ip_family, auth_pref, opt.user, opt.pass);
+    if (!DoQmi(cli, wds.addr, start_req, mv, raw, opt)) return false;
+    if (!qmi::ParseWdsStartNetworkResp(mv, rc, out_handle) || !rc.Ok() || out_handle == 0) {
+        std::printf("  [IPv%u] WDS_START_NETWORK_INTERFACE failed: result=%u error=%s (0x%04X)\n",
+                    ip_family, rc.result, qmi::ErrorName(rc.error), rc.error);
+        PrintStartNetworkError(mv);
+        return false;
+    }
+    std::printf("  [IPv%u] WDS_START_NETWORK_INTERFACE OK pkt_data_handle=0x%08X\n", ip_family, out_handle);
+
+    if (DoQmi(cli, wds.addr, qmi::BuildWdsGetRuntimeSettingsReq(cli.NextTxnId(), 0x00002390u), mv, raw, opt)) {
+        qmi::WdsRuntimeSettings rt{};
+        if (qmi::ParseWdsRuntimeSettingsResp(mv, rc, rt) && rc.Ok()) {
+            if (rt.has_ipv4) {
+                std::printf("    IPv4 addr : %s  mask=%s  gw=%s\n",
+                            FormatIpv4HostOrder(rt.ipv4_addr).c_str(),
+                            FormatIpv4HostOrder(rt.ipv4_subnet).c_str(),
+                            FormatIpv4HostOrder(rt.ipv4_gateway).c_str());
+                std::printf("    IPv4 DNS  : %s, %s\n",
+                            FormatIpv4HostOrder(rt.ipv4_dns1).c_str(),
+                            FormatIpv4HostOrder(rt.ipv4_dns2).c_str());
+            }
+            if (rt.has_ipv6) {
+                std::printf("    IPv6 addr : %s/%u  gw=%s/%u\n",
+                            FormatIpv6(rt.ipv6_addr).c_str(), rt.ipv6_prefix_len,
+                            FormatIpv6(rt.ipv6_gateway).c_str(), rt.ipv6_gateway_prefix_len);
+                std::printf("    IPv6 DNS  : %s, %s\n",
+                            FormatIpv6(rt.ipv6_dns1).c_str(),
+                            FormatIpv6(rt.ipv6_dns2).c_str());
+            }
+            std::printf("    MTU       : %u\n", rt.mtu);
+        } else {
+            std::printf("  [IPv%u] WDS_GET_RUNTIME_SETTINGS error: %s (0x%04X)\n",
+                        ip_family, qmi::ErrorName(rc.error), rc.error);
+        }
+    }
+    return true;
+}
+
+void RunWdsTestData(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== WDS Data Session Test (QMAPv5) ===\n");
+    uint8_t auth_pref = 0;
+    uint8_t pdp_type = 0;
+    if (!ParseAuthPref(opt.auth, auth_pref) || !ParsePdpType(opt.pdp, pdp_type)) {
+        std::printf("  [!] Invalid --auth or --pdp value.\n");
+        return;
+    }
+
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+
+    // 1. DPM_OPEN_PORT (0x2F:0x20)
+    ipcr::RouterService dpm{};
+    if (FindFirstService(port, qmi::svc::kDpm, 1, dpm)) {
+        qmi::DpmHwDataPort hw{opt.ep_type, opt.iface_id, opt.rx_pipe, opt.tx_pipe};
+        if (DoQmi(cli, dpm.addr, qmi::BuildDpmOpenPortReq(cli.NextTxnId(), {hw}), mv, raw, opt) &&
+            qmi::ParseResultCode(mv, rc)) {
+            std::printf("  DPM_OPEN_PORT (ep_type=%u iface=%u rx=%u tx=%u): result=%u error=%s (0x%04X)\n",
+                        hw.ep_type, hw.iface_id, hw.rx_id, hw.tx_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+        }
+    } else {
+        std::printf("  [warn] DPM (0x002F) not found; continuing.\n");
+    }
+
+    // 2. WDA_SET_DATA_FORMAT (0x1A:0x20, RAW_IP + QMAPv5)
+    ipcr::RouterService wda{};
+    if (FindFirstService(port, qmi::svc::kWda, 1, wda)) {
+        qmi::WdaDataFormat fmt{};
+        fmt.ep_type = opt.ep_type;
+        fmt.ep_iface_id = opt.iface_id;
+        if (DoQmi(cli, wda.addr, qmi::BuildWdaSetDataFormatReq(cli.NextTxnId(), fmt), mv, raw, opt)) {
+            qmi::WdaDataFormat resp_fmt{};
+            if (qmi::ParseWdaDataFormatResp(mv, rc, resp_fmt)) {
+                std::printf("  WDA_SET_DATA_FORMAT (QMAPv5): result=%u error=%s (0x%04X) link=%u ul_agg=%u dl_agg=%u dl_max=%u/%u\n",
+                            rc.result, qmi::ErrorName(rc.error), rc.error,
+                            resp_fmt.link_protocol, resp_fmt.ul_agg_protocol, resp_fmt.dl_agg_protocol,
+                            resp_fmt.dl_max_datagrams, resp_fmt.dl_max_size);
+            }
+        }
+    } else {
+        std::printf("  [warn] WDA (0x001A) not found; continuing.\n");
+    }
+
+    // 3. WDS_BIND_MUX_DATA_PORT + START_NETWORK_INTERFACE + GET_RUNTIME_SETTINGS
+    const bool want_v4 = (pdp_type == qmi::kWdsPdpTypeIpv4 || pdp_type == qmi::kWdsPdpTypeIpv4v6);
+    const bool want_v6 = (pdp_type == qmi::kWdsPdpTypeIpv6 || pdp_type == qmi::kWdsPdpTypeIpv4v6);
+
+    uint32_t h_v4 = 0, h_v6 = 0;
+    ipcr::RouterAddress addr_v4{}, addr_v6{};
+    ipcr::IpcrWinPort port_v6;
+    bool port_v6_open = false;
+
+    if (want_v4) {
+        (void)StartAndPrintWdsFamily(port, cli, 4, auth_pref, opt, h_v4, addr_v4);
+    }
+    if (want_v6) {
+        if (want_v4 && port_v6.Open() == ERROR_SUCCESS) {
+            port_v6_open = true;
+            ipcr::QmiClient cli_v6(port_v6);
+            (void)StartAndPrintWdsFamily(port_v6, cli_v6, 6, auth_pref, opt, h_v6, addr_v6);
+        } else if (!want_v4) {
+            (void)StartAndPrintWdsFamily(port, cli, 6, auth_pref, opt, h_v6, addr_v6);
+        }
+    }
+
+    if (opt.hold_sec > 0 && (h_v4 != 0 || h_v6 != 0)) {
+        std::printf("  Holding data session(s) for %u second(s)...\n", opt.hold_sec);
+        Sleep(opt.hold_sec * 1000u);
+    }
+
+    if (opt.stop_after) {
+        if (h_v4 != 0) {
+            (void)DoQmi(cli, addr_v4, qmi::BuildWdsStopNetworkReq(cli.NextTxnId(), h_v4), mv, raw, opt);
+            std::printf("  [IPv4] Stopped handle 0x%08X\n", h_v4);
+        }
+        if (h_v6 != 0) {
+            if (port_v6_open) {
+                ipcr::QmiClient cli_v6(port_v6);
+                (void)DoQmi(cli_v6, addr_v6, qmi::BuildWdsStopNetworkReq(cli_v6.NextTxnId(), h_v6), mv, raw, opt);
+            } else {
+                (void)DoQmi(cli, addr_v6, qmi::BuildWdsStopNetworkReq(cli.NextTxnId(), h_v6), mv, raw, opt);
+            }
+            std::printf("  [IPv6] Stopped handle 0x%08X\n", h_v6);
+        }
+    }
+    if (port_v6_open) port_v6.Close();
+}
+
+bool ParseU32Arg(const char* s, uint32_t& out) {
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s, &end, 0);
+    if (!end || *end != '\0') return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
 bool ParseArgs(int argc, char** argv, CliOptions& opt) {
     if (argc < 2) return false;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
+        uint32_t val = 0;
         if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
             PrintUsage();
             std::exit(0);
         } else if (std::strcmp(a, "--verbose") == 0) {
             opt.verbose = true;
+        } else if (std::strcmp(a, "--reattach") == 0) {
+            opt.reattach = true;
+        } else if (std::strcmp(a, "--stop") == 0) {
+            opt.stop_after = true;
         } else if (std::strcmp(a, "--timeout") == 0 && i + 1 < argc) {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(argv[++i], &end, 10);
-            if (!end || *end != '\0' || v == 0 || v > 60000) return false;
-            opt.timeout_ms = static_cast<uint32_t>(v);
+            if (!ParseU32Arg(argv[++i], val) || val == 0 || val > 60000) return false;
+            opt.timeout_ms = val;
+        } else if (std::strcmp(a, "--apn") == 0 && i + 1 < argc) {
+            opt.apn = argv[++i];
+        } else if (std::strcmp(a, "--user") == 0 && i + 1 < argc) {
+            opt.user = argv[++i];
+        } else if (std::strcmp(a, "--pass") == 0 && i + 1 < argc) {
+            opt.pass = argv[++i];
+        } else if (std::strcmp(a, "--auth") == 0 && i + 1 < argc) {
+            opt.auth = argv[++i];
+            uint8_t tmp = 0;
+            if (!ParseAuthPref(opt.auth, tmp)) return false;
+        } else if (std::strcmp(a, "--pdp") == 0 && i + 1 < argc) {
+            opt.pdp = argv[++i];
+            uint8_t tmp = 0;
+            if (!ParsePdpType(opt.pdp, tmp)) return false;
+        } else if (std::strcmp(a, "--profile") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val == 0 || val > 24) return false;
+            opt.profile = static_cast<uint8_t>(val);
+        } else if (std::strcmp(a, "--mux") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val == 0 || val > 255) return false;
+            opt.mux_id = static_cast<uint8_t>(val);
+        } else if (std::strcmp(a, "--ep-type") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 16) return false;
+            opt.ep_type = val;
+        } else if (std::strcmp(a, "--iface-id") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 255) return false;
+            opt.iface_id = val;
+        } else if (std::strcmp(a, "--rx-pipe") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 31) return false;
+            opt.rx_pipe = val;
+        } else if (std::strcmp(a, "--tx-pipe") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 31) return false;
+            opt.tx_pipe = val;
+        } else if (std::strcmp(a, "--hold") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 3600) return false;
+            opt.hold_sec = val;
         } else if (a[0] != '-' && opt.command.empty()) {
             opt.command = a;
         } else {
             return false;
         }
     }
+    if ((opt.command == "set-attach-apn" || opt.command == "wds-test-data") && opt.apn.empty()) {
+        return false;
+    }
     return opt.command == "check" || opt.command == "info" || opt.command == "sim" || opt.command == "net" ||
            opt.command == "pdc" || opt.command == "ims" || opt.command == "all" || opt.command == "scan-all" ||
-           opt.command == "ssctl-restart" || opt.command == "online" || opt.command == "lpm";
+           opt.command == "ssctl-restart" || opt.command == "online" || opt.command == "lpm" ||
+           opt.command == "diag-rf" || opt.command == "wds-profiles" || opt.command == "set-attach-apn" ||
+           opt.command == "wds-test-data";
 }
 
 }  // namespace
@@ -551,6 +1029,14 @@ int main(int argc, char** argv) {
         RunSetOperatingMode(port, cli, opt, 0);
     } else if (opt.command == "lpm") {
         RunSetOperatingMode(port, cli, opt, 1);
+    } else if (opt.command == "diag-rf") {
+        RunDiagRf(port, cli, opt);
+    } else if (opt.command == "wds-profiles") {
+        RunWdsProfiles(port, cli, opt);
+    } else if (opt.command == "set-attach-apn") {
+        RunSetAttachApn(port, cli, opt);
+    } else if (opt.command == "wds-test-data") {
+        RunWdsTestData(port, cli, opt);
     } else if (opt.command == "all") {
         RunCheck(port, cli, opt);
         std::printf("\n");
