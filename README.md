@@ -51,3 +51,8 @@ Produces signed ARM64 packages (`EpiRmtfsMem.sys`, `EpiIpa.sys`, `EpiMbb.sys`) w
 ```cmd
 python tools\reassemble_mpss.py --image ..\stock-rom\parts\modem.img --ipa-fw ..\stock-rom\vx\firmware\yupik_ipa_fws.elf
 ```
+
+## Roadmap (Next)
+
+- **Stage 2:** Boot auto-start services (keeping `AMSS` `ConfigFlags=1` armed across reboots), Dual-SIM subscription switching / DSDS (`QMI_NAS_BIND_SUBSCRIPTION` + `QMI_WDS_BIND_SUBSCRIPTION`), and SMS (`MBIM_UUID_SMS` ↔ QMI `WMS`).
+- **Stage 3:** IMS / VoLTE voice integration with `spacewar-audio`'s ADSP `Q6Voice` / `Q6APR` path.
