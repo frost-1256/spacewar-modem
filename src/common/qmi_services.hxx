@@ -80,12 +80,15 @@ constexpr uint16_t kUimReadTransparent = 0x0020;
 constexpr uint16_t kUimReadRecord = 0x0021;
 constexpr uint16_t kUimVerifyPin = 0x0026;
 constexpr uint16_t kUimGetCardStatus = 0x002F;
+constexpr uint16_t kUimSwitchSlot = 0x0046;
 constexpr uint16_t kUimGetSlotsStatus = 0x0047;
-constexpr uint16_t kUimSwitchSlot = 0x0048;
 
 // NAS (0x03)
+constexpr uint16_t kNasNetworkScan = 0x0021;
+constexpr uint16_t kNasInitiateNetworkRegister = 0x0022;
 constexpr uint16_t kNasGetServingSystem = 0x0024;
 constexpr uint16_t kNasGetHomeNetwork = 0x0025;
+constexpr uint16_t kNasBindSubscription = 0x0045;
 constexpr uint16_t kNasGetSysInfo = 0x004D;
 constexpr uint16_t kNasGetSignalInfo = 0x004F;
 
@@ -110,6 +113,11 @@ constexpr uint16_t kImsaSrvStatusInd = 0x0024;
 constexpr uint16_t kServregRegisterListener = 0x0020;
 constexpr uint16_t kServregQueryState = 0x0021;
 
+// DSD (0x2A) — binary-verified SM7325 libqmiservices.so / libqcrilNr.so
+constexpr uint16_t kDsdGetSystemStatus = 0x0024;
+constexpr uint16_t kDsdSwitchDds = 0x004E;
+constexpr uint16_t kDsdGetCurrentDds = 0x004F;
+
 // Stage 1 prep: DPM (0x2F), WDA (0x1A), WDS (0x01)
 constexpr uint16_t kDpmOpenPort = 0x0020;
 constexpr uint16_t kDpmClosePort = 0x0021;
@@ -128,6 +136,8 @@ constexpr uint16_t kWdsSetClientIpFamilyPref = 0x004D;
 constexpr uint16_t kWdsSetLteAttachPdnList = 0x0093;
 constexpr uint16_t kWdsGetLteAttachPdnList = 0x0094;
 constexpr uint16_t kWdsBindMuxDataPort = 0x00A2;
+constexpr uint16_t kWdsBindSubscription = 0x00AF;
+constexpr uint16_t kWdsGetBindSubscription = 0x00B0;
 }  // namespace msg
 
 // ============================================================================

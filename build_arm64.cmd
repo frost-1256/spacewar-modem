@@ -37,30 +37,37 @@ set "INCS=/external:I "%VC%\include" /external:I "%KIT%\Include\%VER%\ucrt" /ext
 set "LFLAGS=/NOLOGO /WX /MACHINE:ARM64 /SUBSYSTEM:CONSOLE /INCREMENTAL:NO /OPT:REF /OPT:ICF /GUARD:CF /DYNAMICBASE /NXCOMPAT /DEBUG"
 set "LIBS=/LIBPATH:"%VC%\lib\arm64" /LIBPATH:"%KIT%\Lib\%VER%\ucrt\arm64" /LIBPATH:"%KIT%\Lib\%VER%\um\arm64""
 
-echo [1/4] Compile ARM64 Release objects
+echo [1/5] Compile ARM64 Release objects
 "%BIN%\cl.exe" %CFLAGS% %INCS% /Fo"%OBJ%\\" /Fd"%OBJ%\cl.pdb" ^
  "%ROOT%\src\transport\ipcr_win.cpp" ^
  "%ROOT%\src\rmtfs\epirmtfs.cpp" ^
- "%ROOT%\src\probe\epimodemprobe.cpp" || exit /b 1
+ "%ROOT%\src\probe\epimodemprobe.cpp" ^
+ "%ROOT%\src\service\epimodemd.cpp" || exit /b 1
 
-echo [2/4] Link epirmtfs.exe (ARM64)
+echo [2/5] Link epirmtfs.exe (ARM64)
 "%BIN%\link.exe" %LFLAGS% %LIBS% /PDB:"%OUT%\epirmtfs.pdb" /OUT:"%OUT%\epirmtfs.exe" ^
  "%OBJ%\epirmtfs.obj" "%OBJ%\ipcr_win.obj" kernel32.lib || exit /b 1
 
-echo [3/4] Link epimodemprobe.exe (ARM64)
+echo [3/5] Link epimodemprobe.exe (ARM64)
 "%BIN%\link.exe" %LFLAGS% %LIBS% /PDB:"%OUT%\epimodemprobe.pdb" /OUT:"%OUT%\epimodemprobe.exe" ^
  "%OBJ%\epimodemprobe.obj" "%OBJ%\ipcr_win.obj" kernel32.lib || exit /b 1
 
+echo [4/5] Link epimodemd.exe (ARM64 native Windows Service)
+"%BIN%\link.exe" %LFLAGS% %LIBS% /PDB:"%OUT%\epimodemd.pdb" /OUT:"%OUT%\epimodemd.exe" ^
+ "%OBJ%\epimodemd.obj" kernel32.lib advapi32.lib cfgmgr32.lib || exit /b 1
+
 if defined CERT (
   echo [Sign] Signing with thumbprint %CERT%
-  "%KIT%\bin\%VER%\x64\signtool.exe" sign /fd SHA256 /s My /sha1 %CERT% "%OUT%\epirmtfs.exe" "%OUT%\epimodemprobe.exe" || exit /b 1
+  "%KIT%\bin\%VER%\x64\signtool.exe" sign /fd SHA256 /s My /sha1 %CERT% "%OUT%\epirmtfs.exe" "%OUT%\epimodemprobe.exe" "%OUT%\epimodemd.exe" || exit /b 1
 )
 
-echo [4/4] Verify ARM64 imports (inbox DLLs only)
+echo [5/5] Verify ARM64 imports (inbox DLLs only)
 echo --- epirmtfs.exe imports ---
 "%HOSTBIN%\dumpbin.exe" /nologo /imports "%OUT%\epirmtfs.exe" | findstr /i "\.dll"
 echo --- epimodemprobe.exe imports ---
 "%HOSTBIN%\dumpbin.exe" /nologo /imports "%OUT%\epimodemprobe.exe" | findstr /i "\.dll"
+echo --- epimodemd.exe imports ---
+"%HOSTBIN%\dumpbin.exe" /nologo /imports "%OUT%\epimodemd.exe" | findstr /i "\.dll"
 
 echo ARM64_BUILD_OK
 exit /b 0

@@ -173,6 +173,7 @@ constexpr uint32_t kRadioState = 3u;
 constexpr uint32_t kPin = 4u;
 constexpr uint32_t kHomeProvider = 6u;
 constexpr uint32_t kPreferredProviders = 7u;
+constexpr uint32_t kVisibleProviders = 8u;
 constexpr uint32_t kRegisterState = 9u;
 constexpr uint32_t kPacketService = 10u;
 constexpr uint32_t kSignalState = 11u;
@@ -273,10 +274,10 @@ constexpr uint32_t kMtu = 0x08u;
 
 namespace pin_type {
 constexpr uint32_t kNone = 0u;
-constexpr uint32_t kPin1 = 2u;   // MBIMPinTypePin1 = 2
-constexpr uint32_t kPin2 = 3u;   // MBIMPinTypePin2 = 3
-constexpr uint32_t kPuk1 = 7u;   // MBIMPinTypePuk1 = 7
-constexpr uint32_t kPuk2 = 8u;   // MBIMPinTypePuk2 = 8
+constexpr uint32_t kPin1 = 2u;    // MBIMPinTypePin1 = 2
+constexpr uint32_t kPin2 = 3u;    // MBIMPinTypePin2 = 3
+constexpr uint32_t kPuk1 = 11u;   // MBIMPinTypePuk1 = 11 (MBIM 1.0 Table 10-33)
+constexpr uint32_t kPuk2 = 12u;   // MBIMPinTypePuk2 = 12 (MBIM 1.0 Table 10-33)
 }  // namespace pin_type
 
 namespace pin_state {
@@ -331,14 +332,22 @@ constexpr uint16_t kUimReadTransparent = 0x0020u;
 constexpr uint16_t kUimVerifyPin = 0x0026u;
 constexpr uint16_t kUimUnblockPin = 0x0027u;
 constexpr uint16_t kUimGetCardStatus = 0x002Fu;
+constexpr uint16_t kUimSwitchSlot = 0x0046u;  // Binary-verified SM7325 UIM IDL: TLV 0x01 u8 logical, TLV 0x02 u32 physical
 constexpr uint16_t kUimGetSlotsStatus = 0x0047u;
-constexpr uint16_t kUimSwitchSlot = 0x0048u;
 
+constexpr uint16_t kNasNetworkScan = 0x0021u;             // Binary-verified libqmiservices.so nas_qmi_idl_service_object_v01
+constexpr uint16_t kNasInitiateNetworkRegister = 0x0022u; // Binary-verified libqmiservices.so: TLV 0x01 u8 (1=Auto,2=Manual), 0x10 5B, 0x11 u8, 0x12 u8
 constexpr uint16_t kNasGetServingSystem = 0x0024u;
 constexpr uint16_t kNasGetHomeNetwork = 0x0025u;
+constexpr uint16_t kNasBindSubscription = 0x0045u;  // Binary-verified libqmiservices.so: TLV 0x01 u8 (0=Primary, 1=Secondary)
 constexpr uint16_t kNasGetSignalInfo = 0x004Fu;
 
 constexpr uint16_t kDsdGetSystemStatus = 0x0024u;
+constexpr uint16_t kDsdSwitchDds = 0x004Eu;       // Binary-verified libqcrilNr.so 0xe291f8: TLV 0x01 u32 (1=Pri,2=Sec), TLV 0x10 u32 (0=Permanent)
+constexpr uint16_t kDsdGetCurrentDds = 0x004Fu;   // Binary-verified libqcrilNr.so 0xe1a370: resp TLV 0x10 u32 (1=Pri,2=Sec)
+constexpr uint32_t kDsdSubsPrimary = 1u;
+constexpr uint32_t kDsdSubsSecondary = 2u;
+constexpr uint32_t kDsdSwitchPermanent = 0u;
 
 constexpr uint16_t kWdsStartNetwork = 0x0020u;
 constexpr uint16_t kWdsStopNetwork = 0x0021u;
@@ -350,6 +359,9 @@ constexpr uint16_t kWdsSetIpFamilyPref = 0x004Du;
 constexpr uint16_t kWdsSetLteAttachPdnList = 0x0093u;
 constexpr uint16_t kWdsGetLteAttachPdnList = 0x0094u;
 constexpr uint16_t kWdsBindMuxDataPort = 0x00A2u;
+constexpr uint16_t kWdsBindSubscription = 0x00AFu;  // Binary-verified libqmiservices.so: TLV 0x01 u32 (1=Primary, 2=Secondary)
+constexpr uint32_t kWdsSubsPrimary = 1u;
+constexpr uint32_t kWdsSubsSecondary = 2u;
 
 constexpr uint16_t kWdaSetDataFormat = 0x0020u;
 constexpr uint16_t kDpmOpenPort = 0x0020u;
@@ -1125,6 +1137,7 @@ constexpr uint32_t kHomeProvider = 1u << 2;
 constexpr uint32_t kRegisterState = 1u << 3;
 constexpr uint32_t kPacketService = 1u << 4;
 constexpr uint32_t kSignalState = 1u << 5;
+constexpr uint32_t kSubscriberReset = 1u << 6;
 }  // namespace ind_bit
 
 // ============================================================================
@@ -1142,17 +1155,22 @@ public:
         m_max_control_transfer = kMaxControlTransfer;
         m_ex_version = m_max_ex_version;
         m_active_slot = 0u;
+        m_active_logical_slot = 0u;
+        m_slot_mapping_unknown = false;
         m_next_txn = 1u;
         m_data_port_opened = false;
         m_sig_interval = 0u;
         m_rssi_threshold = 0u;
         m_err_threshold = 0u;
         m_last_ready_state = ready_state::kNotInitialized;
+        m_last_ind_reg_state = reg_state::kUnknown;
+        m_last_ind_pkt_state = pkt_state::kDetached;
+        m_last_ind_rssi = 99u;
+        m_last_ind_home_ok = false;
+        m_last_ind_op_mode = 0xFFu;
         m_pending_ind_mask = 0u;
         m_last_imei[0] = '\0';
-        memset(&m_attach_cache, 0, sizeof(m_attach_cache));
-        m_attach_cache.ip_type = ip_type::kIpv4v6;
-        m_attach_cache.source = 1u;
+        WipeAttachCache();
         m_diag = EngineDiag{};
         memset(m_sessions, 0, sizeof(m_sessions));
     }
@@ -1165,10 +1183,54 @@ public:
     bool IsOpened() const noexcept { return m_opened; }
     uint16_t NegotiatedExVersion() const noexcept { return m_ex_version; }
     uint32_t ActiveSlot() const noexcept { return m_active_slot; }
+    uint8_t ActiveLogicalSlot() const noexcept { return m_active_logical_slot; }
+    bool IsSlotMappingUnknown() const noexcept { return m_slot_mapping_unknown; }
     const EngineDiag& Diagnostics() const noexcept { return m_diag; }
     bool HasPendingIndication() const noexcept { return m_opened && m_pending_ind_mask != 0u; }
     const SessionState& GetSession(uint32_t id) const noexcept {
         return m_sessions[id < kMaxSessions ? id : 0u];
+    }
+
+    // Periodic passive-level poll (serialized on single MBIM worker thread):
+    // detects async MPSS transitions after Radio ON, Slot Switch, or cold-boot AMSS bring-up
+    // (e.g. Searching -> Home, Detached -> Attached, signal bar changes) and queues unsolicited
+    // MBIM_INDICATE_STATUS frames so WwanSvc / Windows Settings stay live without restarting.
+    bool PollUnsolicitedUpdates() noexcept {
+        if (!m_opened || m_slot_mapping_unknown) return false;
+
+        uint8_t op_mode = 0xFFu;
+        if (FetchDmsOpMode(op_mode)) {
+            if (m_last_ind_op_mode != 0u && op_mode == 0u) {
+                QueueIndications(ind_bit::kRadioState | ind_bit::kSubscriberReady | ind_bit::kHomeProvider |
+                                 ind_bit::kRegisterState | ind_bit::kPacketService | ind_bit::kSignalState);
+            } else if (m_last_ind_op_mode == 0u && op_mode != 0u) {
+                QueueIndications(ind_bit::kRadioState);
+            }
+            m_last_ind_op_mode = op_mode;
+        }
+
+        uint32_t rstate = reg_state::kDeregistered, ps = pkt_state::kDetached, dc = data_class::kNone;
+        uint64_t ul = 0, dl = 0;
+        char plmn[12] = {}, op[64] = {};
+        if (FetchServingAndDsd(rstate, ps, dc, ul, dl, plmn, sizeof(plmn), op, sizeof(op))) {
+            if (rstate != m_last_ind_reg_state) {
+                QueueIndications(ind_bit::kRegisterState);
+                if (rstate == reg_state::kHome && !m_last_ind_home_ok) {
+                    QueueIndications(ind_bit::kHomeProvider);
+                }
+            }
+            if (ps != m_last_ind_pkt_state) {
+                QueueIndications(ind_bit::kPacketService);
+            }
+        }
+
+        const uint32_t rssi = FetchSignalRssi();
+        const bool unk_changed = (rssi == 99u) != (m_last_ind_rssi == 99u);
+        const int32_t diff = static_cast<int32_t>(rssi) - static_cast<int32_t>(m_last_ind_rssi);
+        if (unk_changed || (rssi != 99u && (diff >= 2 || diff <= -2))) {
+            QueueIndications(ind_bit::kSignalState);
+        }
+        return HasPendingIndication();
     }
 
     // Pops and serializes one queued unsolicited MBIM_INDICATE_STATUS frame (if any).
@@ -1185,6 +1247,19 @@ public:
             m_pending_ind_mask &= ~ind_bit::kRadioState;
             if (QueryRadioState(dst, dst_cap, dst_len) == status::kSuccess) {
                 return WriteIndicate(kUuidBasicConnect, cid::kRadioState, dst, dst_len, out_buf, out_cap, out_len);
+            }
+            return false;
+        }
+        if ((m_pending_ind_mask & ind_bit::kSubscriberReset) != 0u) {
+            m_pending_ind_mask &= ~ind_bit::kSubscriberReset;
+            InfoBufWriter w(dst, dst_cap, 28u);
+            w.PutU32(0u, ready_state::kNotInitialized);
+            w.AppendAsciiUtf16Le(4u, "");
+            w.AppendAsciiUtf16Le(12u, "");
+            w.PutU32(20u, 0u);
+            w.PutU32(24u, 0u);
+            if (w.Ok()) {
+                return WriteIndicate(kUuidBasicConnect, cid::kSubscriberReadyStatus, dst, w.Size(), out_buf, out_cap, out_len);
             }
             return false;
         }
@@ -1548,9 +1623,13 @@ private:
                     st = (cmd_type == kCommandTypeQuery) ? QueryHomeProvider(dst, dst_cap, dst_len)
                                                          : status::kInvalidDeviceServiceOperation;
                     break;
+                case cid::kVisibleProviders:
+                    st = (cmd_type == kCommandTypeQuery) ? QueryVisibleProviders(info, info_len, dst, dst_cap, dst_len)
+                                                         : status::kInvalidDeviceServiceOperation;
+                    break;
                 case cid::kRegisterState:
                     st = (cmd_type == kCommandTypeQuery) ? QueryRegisterState(dst, dst_cap, dst_len)
-                                                         : QueryRegisterState(dst, dst_cap, dst_len);
+                                                         : SetRegisterState(info, info_len, dst, dst_cap, dst_len);
                     break;
                 case cid::kPacketService:
                     st = QueryPacketService(dst, dst_cap, dst_len);
@@ -1624,8 +1703,8 @@ private:
             }
         }
 
-        return WriteCommandDone(txn_id, uuid, cmd_cid, st, (st == status::kSuccess) ? dst : nullptr,
-                                (st == status::kSuccess) ? dst_len : 0u, out_buf, out_cap, out_len);
+        return WriteCommandDone(txn_id, uuid, cmd_cid, st, (dst_len > 0u) ? dst : nullptr,
+                                dst_len, out_buf, out_cap, out_len);
     }
 
     // ------------------------------------------------------------------------
@@ -1634,8 +1713,9 @@ private:
     uint32_t BuildDeviceServices(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
         static constexpr uint32_t kBcCids[] = {
             cid::kDeviceCaps, cid::kSubscriberReadyStatus, cid::kRadioState, cid::kPin,
-            cid::kHomeProvider, cid::kRegisterState, cid::kPacketService, cid::kSignalState,
-            cid::kConnect, cid::kIpConfiguration, cid::kDeviceServices, cid::kDeviceServiceSubscribeList};
+            cid::kHomeProvider, cid::kVisibleProviders, cid::kRegisterState, cid::kPacketService,
+            cid::kSignalState, cid::kConnect, cid::kIpConfiguration, cid::kDeviceServices,
+            cid::kDeviceServiceSubscribeList};
         static constexpr uint32_t kSmsCids[] = {cid::kSmsConfiguration};
         static constexpr uint32_t kExtCids[] = {
             cid::kMsSysCaps, cid::kMsDeviceCapsV2, cid::kMsDeviceSlotMappings,
@@ -1784,8 +1864,8 @@ private:
         char imsi[32] = {};
         char iccid[32] = {};
         char msisdn[32] = {};
-        const uint8_t iccid_sess = (m_active_slot == 0u) ? 6u : 7u;  // CARD_ON_SLOT1 / CARD_ON_SLOT2
-        const uint8_t gw_sess = (m_active_slot == 0u) ? 0u : 2u;     // PRIMARY_GW / SECONDARY_GW
+        const uint8_t iccid_sess = (m_active_logical_slot == 0u) ? 6u : 7u;  // CARD_ON_SLOT1 / CARD_ON_SLOT2
+        const uint8_t gw_sess = (m_active_logical_slot == 0u) ? 0u : 2u;     // PRIMARY_GW / SECONDARY_GW
         if (rstate == ready_state::kInitialized || rstate == ready_state::kDeviceLocked) {
             static constexpr uint8_t kMfPath[2] = {0x00u, 0x3Fu};
             ReadUimTransparentBcd(iccid_sess, 0x2FE2u, kMfPath, sizeof(kMfPath), false, iccid, sizeof(iccid));
@@ -1796,7 +1876,7 @@ private:
         if (rstate == ready_state::kInitialized) {
             static constexpr uint8_t kUsimPath[4] = {0x00u, 0x3Fu, 0xFFu, 0x7Fu};
             ReadUimTransparentBcd(gw_sess, 0x6F07u, kUsimPath, sizeof(kUsimPath), true, imsi, sizeof(imsi));
-            if (m_active_slot == 0u) {
+            if (m_active_logical_slot == 0u) {
                 size_t rlen = 0;
                 uint16_t res = 0, err = 0;
                 QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kDmsGetMsisdn);
@@ -1923,12 +2003,12 @@ private:
                     const bool call_ok = CallQmi(qmi_k::kSvcDms, qmi_k::kDmsSetOpMode, qb, rlen, res, err);
                     m_diag.last_set_radio_res = call_ok ? static_cast<uint32_t>(res | (static_cast<uint32_t>(err) << 16))
                                                         : 0xFFFFFFFFu;
-                    for (unsigned poll = 0; poll < 6u; ++poll) {
+                    for (unsigned poll = 0; poll < 15u; ++poll) {
                         if (FetchDmsOpMode(mode) && mode == 0u) {
                             online_ok = true;
                             break;
                         }
-                        if (poll + 1u < 6u) m_qmi.SleepMs(100u);
+                        if (poll + 1u < 15u) m_qmi.SleepMs(100u);
                     }
                 }
                 if (!online_ok) {
@@ -1947,6 +2027,12 @@ private:
         }
 
         // desired_sw == 0u (Radio OFF -> LOW_POWER = 1)
+        // Tear down any active WDS sessions cleanly before transitioning RF to LPM.
+        for (uint32_t s = 0u; s < kMaxSessions; ++s) {
+            if (m_sessions[s].active) {
+                (void)DeactivateSession(s);
+            }
+        }
         if (!got_mode || mode != 1u) {
             QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kDmsSetOpMode);
             qb.AddU8(0x01u, 1u);  // LOW_POWER
@@ -1958,7 +2044,17 @@ private:
             if (!call_ok || res != 0u) {
                 return status::kFailure;
             }
-            if (FetchDmsOpMode(mode) && mode == 0u) {
+            // SM7325 MPSS transitions ONLINE -> LOW_POWER asynchronously (~200-1500 ms while
+            // detaching from the cell tower); poll FetchDmsOpMode instead of checking once immediately!
+            bool lpm_ok = false;
+            for (unsigned poll = 0; poll < 20u; ++poll) {
+                if (FetchDmsOpMode(mode) && mode != 0u) {
+                    lpm_ok = true;
+                    break;
+                }
+                if (poll + 1u < 20u) m_qmi.SleepMs(100u);
+            }
+            if (!lpm_ok) {
                 return status::kFailure;
             }
         } else {
@@ -2023,10 +2119,20 @@ private:
 
         if (op != pin_op::kEnter) return status::kNoDeviceSupport;
 
+        uint8_t logical_slot = 0u;
+        if (!VerifyActiveLogicalSubscription(logical_slot)) {
+            return status::kFailure;
+        }
+        uint8_t card_state = 0u, app_state = 0u, pin1_state = 0u;
+        bool has_card = false;
+        if (!FetchUimPrimaryState(card_state, app_state, pin1_state, has_card) || !has_card || card_state != 1u) {
+            return status::kFailure;
+        }
+        const uint8_t gw_sess = (logical_slot == 0u) ? 0u : 2u;
         if (ptype == pin_type::kPin1) {
             if (pin_len < 4u || pin_len > 8u) return status::kInvalidParameters;
             QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kUimVerifyPin);
-            const uint8_t sess[2] = {0u, 0u};  // PRIMARY_GW_PROVISIONING
+            const uint8_t sess[2] = {gw_sess, 0u};
             qb.AddTlv(0x01u, sess, sizeof(sess));
             uint8_t info_tlv[2 + 8] = {1u, static_cast<uint8_t>(pin_len)};  // pin_id = PIN1 (1)
             memcpy(info_tlv + 2u, pin, pin_len);
@@ -2041,7 +2147,7 @@ private:
         if (ptype == pin_type::kPuk1) {
             if (pin_len != 8u || new_pin_len < 4u || new_pin_len > 8u) return status::kInvalidParameters;
             QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kUimUnblockPin);
-            const uint8_t sess[2] = {0u, 0u};
+            const uint8_t sess[2] = {gw_sess, 0u};
             qb.AddTlv(0x01u, sess, sizeof(sess));
             uint8_t ub[3 + 16] = {};
             ub[0] = 1u;  // PIN1
@@ -2100,9 +2206,11 @@ private:
         }
         if (!got_home) {
             m_diag.home_plmn_ok = 0u;
+            m_last_ind_home_ok = false;
             return status::kProviderNotVisible;
         }
         m_diag.home_plmn_ok = 1u;
+        m_last_ind_home_ok = true;
 
         // Windows WWAN_PROVIDER limits: ProviderId = 7 WCHARs (max 6 chars), ProviderName = 21 WCHARs (max 20 chars).
         char plmn_c[7] = {};
@@ -2118,6 +2226,136 @@ private:
         w.PutU32(20u, 1u);  // CellularClass = GSM
         w.PutU32(24u, 99u); // RSSI unknown
         w.PutU32(28u, 99u); // ErrorRate unknown
+        if (!w.Ok()) return status::kFailure;
+        out_len = w.Size();
+        return status::kSuccess;
+    }
+
+    // ------------------------------------------------------------------------
+    // MBIM_CID_VISIBLE_PROVIDERS (8) — Manual 3GPP Network Scan (QMI_NAS_NETWORK_SCAN 0x0021)
+    // ------------------------------------------------------------------------
+    static uint32_t MapQmiScanStatusToMbimState(uint8_t st) noexcept {
+        // MBIM 1.0 Table 10-53 (MBIM_PROVIDER_STATE):
+        //   0x01=Home, 0x02=Forbidden, 0x04=Preferred, 0x08=Visible, 0x10=Registered, 0x20=PreferredMulticarrier
+        uint32_t mbim = 0x08u;  // MBIMProviderStateVisible
+        const uint8_t avail = static_cast<uint8_t>(st & 0x03u);
+        const uint8_t home  = static_cast<uint8_t>((st >> 2) & 0x03u);
+        const uint8_t pref  = static_cast<uint8_t>((st >> 4) & 0x03u);
+        if (avail == 2u) mbim |= 0x10u;      // Current -> Registered
+        else if (avail == 3u) mbim |= 0x02u; // Forbidden
+        if (home == 1u) mbim |= 0x01u;       // Home
+        if (pref == 1u) mbim |= 0x04u;       // Preferred
+        return mbim;
+    }
+
+    uint32_t QueryVisibleProviders(const uint8_t* info, size_t info_len,
+                                   uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        if (m_slot_mapping_unknown) return status::kFailure;
+        if (info_len > 0u && info_len < 4u) return status::kInvalidParameters;
+        if (info && info_len >= 4u) {
+            const uint32_t action = LoadU32(info + 0u);
+            if (action > 1u) return status::kInvalidParameters;
+        }
+        uint8_t mode = 0xFFu;
+        if (FetchDmsOpMode(mode) && mode != 0u) {
+            return status::kRadioPowerOff;
+        }
+
+        // Send QMI_NAS_NETWORK_SCAN (0x0021) with empty request (full 3GPP band scan).
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasNetworkScan);
+        size_t rlen = 0;
+        uint16_t res = 0, err = 0;
+        if (!CallQmiTimeout(qmi_k::kSvcNas, qmi_k::kNasNetworkScan, qb, 35000u, rlen, res, err) || res != 0u) {
+            return status::kFailure;
+        }
+
+        struct ScannedPlmn {
+            uint16_t mcc;
+            uint16_t mnc;
+            uint32_t state;
+            bool     pcs_3digit;
+            char     id[8];
+            char     name[24];
+        };
+        static constexpr size_t kMaxScanned = 24u;
+        ScannedPlmn list[kMaxScanned] = {};
+        size_t count = 0u;
+
+        QmiTlv t10{};
+        if (QmiFindTlv(m_resp, rlen, 0x10u, t10) && t10.len >= 2u) {
+            const uint16_t raw_cnt = LoadU16(t10.data);
+            size_t pos = 2u;
+            for (uint16_t i = 0; i < raw_cnt; ++i) {
+                if (t10.len - pos < 6u) break;
+                const uint16_t mcc = LoadU16(t10.data + pos + 0u);
+                const uint16_t mnc = LoadU16(t10.data + pos + 2u);
+                const uint8_t nst  = t10.data[pos + 4u];
+                const uint8_t dlen = t10.data[pos + 5u];
+                pos += 6u;
+                if (t10.len - pos < dlen) break;
+                if (count < kMaxScanned && mcc != 0u) {
+                    ScannedPlmn& e = list[count++];
+                    e.mcc = mcc;
+                    e.mnc = mnc;
+                    e.state = MapQmiScanStatusToMbimState(nst);
+                    e.pcs_3digit = false;
+                    const size_t cn = dlen < (sizeof(e.name) - 1u) ? dlen : (sizeof(e.name) - 1u);
+                    if (cn > 0u) memcpy(e.name, t10.data + pos, cn);
+                    e.name[cn] = '\0';
+                }
+                pos += dlen;
+            }
+        }
+
+        // Cross-reference optional TLV 0x12 (mnc_includes_pcs_digit: u16 count + {u16 mcc, u16 mnc, u8 pcs})
+        QmiTlv t12{};
+        if (QmiFindTlv(m_resp, rlen, 0x12u, t12) && t12.len >= 2u) {
+            const uint16_t pc_cnt = LoadU16(t12.data);
+            size_t pos = 2u;
+            for (uint16_t i = 0; i < pc_cnt && (t12.len - pos) >= 5u; ++i, pos += 5u) {
+                const uint16_t mcc = LoadU16(t12.data + pos + 0u);
+                const uint16_t mnc = LoadU16(t12.data + pos + 2u);
+                const bool pcs = (t12.data[pos + 4u] != 0u);
+                for (size_t j = 0; j < count; ++j) {
+                    if (list[j].mcc == mcc && list[j].mnc == mnc) {
+                        list[j].pcs_3digit = pcs;
+                    }
+                }
+            }
+        }
+
+        for (size_t j = 0; j < count; ++j) {
+            FormatPlmn(list[j].mcc, list[j].mnc, list[j].pcs_3digit, list[j].id, sizeof(list[j].id));
+            if (list[j].name[0] == '\0') {
+                CopyStr(list[j].name, sizeof(list[j].name), list[j].id);
+            }
+        }
+
+        // MBIM_VISIBLE_PROVIDERS_INFO: ElementCount(4) + count * OL_PAIR(8) + MBIM_PROVIDER elements.
+        const size_t fixed_hdr = 4u + count * 8u;
+        InfoBufWriter w(dst, cap, fixed_hdr);
+        w.PutU32(0u, static_cast<uint32_t>(count));
+        for (size_t j = 0; j < count; ++j) {
+            char id_c[7] = {};
+            char nm_c[21] = {};
+            CopyStr(id_c, sizeof(id_c), list[j].id);
+            CopyStr(nm_c, sizeof(nm_c), list[j].name);
+
+            uint8_t elem[128] = {};
+            InfoBufWriter ew(elem, sizeof(elem), 32u);
+            ew.AppendAsciiUtf16Le(0u, id_c);
+            ew.PutU32(8u, list[j].state);
+            ew.AppendAsciiUtf16Le(12u, nm_c);
+            ew.PutU32(20u, 1u);   // CellularClass = GSM
+            ew.PutU32(24u, 99u);  // RSSI unknown
+            ew.PutU32(28u, 99u);  // ErrorRate unknown
+            if (!ew.Ok()) return status::kFailure;
+
+            uint32_t elem_off = 0u;
+            if (!w.AppendRawAt(elem, ew.Size(), elem_off)) return status::kFailure;
+            w.PutU32(4u + j * 8u, elem_off);
+            w.PutU32(8u + j * 8u, static_cast<uint32_t>(ew.Size()));
+        }
         if (!w.Ok()) return status::kFailure;
         out_len = w.Size();
         return status::kSuccess;
@@ -2223,7 +2461,26 @@ private:
             rstate = reg_state::kDeregistered;
             dc = data_class::kNone;
         }
+        // On shared-RAN MOCN networks (e.g. KDDI/SoftBank), NAS_GET_SERVING_SYSTEM can leave the
+        // PLMN description empty while RegState == HOME; fall back to NAS_GET_HOME_NETWORK name.
+        if (rstate == reg_state::kHome && op[0] == '\0') {
+            QmiBuilder hqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasGetHomeNetwork);
+            size_t hrlen = 0;
+            uint16_t hres = 0, herr = 0;
+            if (CallQmi(qmi_k::kSvcNas, qmi_k::kNasGetHomeNetwork, hqb, hrlen, hres, herr) && hres == 0u) {
+                QmiTlv ht{};
+                if (QmiFindTlv(m_resp, hrlen, 0x01u, ht) && ht.len >= 5u) {
+                    const uint8_t dlen = ht.data[4u];
+                    if (ht.len >= 5u + dlen && dlen > 0u) {
+                        size_t cn = dlen < sizeof(op) - 1u ? dlen : sizeof(op) - 1u;
+                        memcpy(op, ht.data + 5u, cn);
+                        op[cn] = '\0';
+                    }
+                }
+            }
+        }
         m_diag.reg_state = rstate;
+        m_last_ind_reg_state = rstate;
 
         char plmn_c[7] = {};
         char op_c[21] = {};
@@ -2249,6 +2506,61 @@ private:
         return status::kSuccess;
     }
 
+    uint32_t SetRegisterState(const uint8_t* info, size_t info_len,
+                              uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        if (m_slot_mapping_unknown) return status::kFailure;
+        if (!info || info_len < 16u) return status::kInvalidParameters;
+        const uint32_t pid_off = LoadU32(info + 0u);
+        const uint32_t pid_sz  = LoadU32(info + 4u);
+        const uint32_t action  = LoadU32(info + 8u);   // 0=Automatic, 1=Manual
+        const uint32_t dclass  = LoadU32(info + 12u);
+        if (action > 1u) return status::kInvalidParameters;
+
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasInitiateNetworkRegister);
+        if (action == 0u) {
+            qb.AddU8(0x01u, 1u);  // QMI_NAS_REGISTER_ACTION_AUTOMATIC = 1
+        } else {
+            char plmn[16] = {};
+            size_t plen = 0u;
+            if (!ReadUtf16LeAsAscii(info, info_len, pid_off, pid_sz, plmn, sizeof(plmn), plen) ||
+                (plen != 5u && plen != 6u)) {
+                return status::kInvalidParameters;
+            }
+            uint32_t mcc = 0u, mnc = 0u;
+            for (size_t i = 0; i < 3u; ++i) {
+                if (plmn[i] < '0' || plmn[i] > '9') return status::kInvalidParameters;
+                mcc = mcc * 10u + static_cast<uint32_t>(plmn[i] - '0');
+            }
+            for (size_t i = 3u; i < plen; ++i) {
+                if (plmn[i] < '0' || plmn[i] > '9') return status::kInvalidParameters;
+                mnc = mnc * 10u + static_cast<uint32_t>(plmn[i] - '0');
+            }
+            uint8_t rat = 8u;  // LTE default
+            if ((dclass & data_class::k5gSa) != 0u) rat = 12u;
+            else if ((dclass & data_class::kLte) != 0u) rat = 8u;
+            else if ((dclass & (data_class::kUmts | data_class::kHsdpa | data_class::kHsupa)) != 0u) rat = 5u;
+            else if ((dclass & (data_class::kGprs | data_class::kEdge)) != 0u) rat = 4u;
+
+            qb.AddU8(0x01u, 2u);  // QMI_NAS_REGISTER_ACTION_MANUAL = 2
+            uint8_t man[5] = {};
+            StoreU16(man + 0u, static_cast<uint16_t>(mcc));
+            StoreU16(man + 2u, static_cast<uint16_t>(mnc));
+            man[4u] = rat;
+            qb.AddTlv(0x10u, man, sizeof(man));
+            qb.AddU8(0x11u, 0u);  // change_duration = PERMANENT
+            qb.AddU8(0x12u, (plen == 6u) ? 1u : 0u);  // mnc_includes_pcs_digit
+        }
+
+        size_t rlen = 0;
+        uint16_t res = 0, err = 0;
+        if (!CallQmiTimeout(qmi_k::kSvcNas, qmi_k::kNasInitiateNetworkRegister, qb, 15000u, rlen, res, err) ||
+            res != 0u) {
+            return status::kFailure;
+        }
+        QueueIndications(ind_bit::kRegisterState | ind_bit::kPacketService | ind_bit::kSignalState);
+        return QueryRegisterState(dst, cap, out_len);
+    }
+
     uint32_t QueryPacketService(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
         uint32_t rstate = reg_state::kDeregistered, ps = pkt_state::kDetached, dc = data_class::kNone;
         uint64_t ul = 0, dl = 0;
@@ -2260,6 +2572,7 @@ private:
             dl = 0ULL;
         }
 
+        m_last_ind_pkt_state = ps;
         // MBIM_PACKET_SERVICE_INFO: 28 bytes (v1) or 32 bytes (MBIMEx 2.0: +FrequencyRange at +28).
         const bool is_v2 = (m_ex_version >= kMbimExVersion20);
         InfoBufWriter w(dst, cap, is_v2 ? 32u : 28u);
@@ -2280,7 +2593,7 @@ private:
     // ------------------------------------------------------------------------
     // MBIM_CID_SIGNAL_STATE (11)
     // ------------------------------------------------------------------------
-    uint32_t QuerySignalState(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+    uint32_t FetchSignalRssi() noexcept {
         uint32_t rssi = 99u;
         QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasGetSignalInfo);
         size_t rlen = 0;
@@ -2303,14 +2616,26 @@ private:
                 rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
             }
         }
+        return rssi;
+    }
 
+    uint32_t QuerySignalState(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        const uint32_t rssi = FetchSignalRssi();
         m_diag.sig_rssi = rssi;
-        InfoBufWriter w(dst, cap, 20u);
+        m_last_ind_rssi = rssi;
+        // MBIMEx 2.0 (MBIM_SIGNAL_STATE_INFO_V2) requires 28 bytes (+20 RsrpSnrOffset, +24 RsrpSnrSize);
+        // MbbCx rejects 20-byte MBIM 1.0 payloads after negotiating MBIMEx 2.0, leaving signal bars at 0%!
+        const bool is_v2 = (m_ex_version >= kMbimExVersion20);
+        InfoBufWriter w(dst, cap, is_v2 ? 28u : 20u);
         w.PutU32(0u, rssi);
         w.PutU32(4u, 99u);
         w.PutU32(8u, m_sig_interval);
         w.PutU32(12u, m_rssi_threshold);
         w.PutU32(16u, m_err_threshold);
+        if (is_v2) {
+            w.PutU32(20u, 0u);  // RsrpSnrOffset = 0 (legacy RSSI active)
+            w.PutU32(24u, 0u);  // RsrpSnrSize = 0
+        }
         if (!w.Ok()) return status::kFailure;
         out_len = w.Size();
         return status::kSuccess;
@@ -2360,7 +2685,7 @@ private:
         const uint8_t* ctx_uuid = info + 44u;
 
         if (cmd == 0u) {
-            DeactivateSession(sid);
+            if (!DeactivateSession(sid)) return status::kFailure;
             return WriteConnectInfo(sid, dst, cap, out_len);
         }
         if (cmd != 1u) return status::kInvalidParameters;
@@ -2422,6 +2747,25 @@ private:
                         uint32_t& out_handle) noexcept {
         out_handle = 0u;
         const uint8_t scope = WdsScope(sid, ip_family);
+        uint8_t logical_slot = 0u;
+        if (!VerifyActiveLogicalSubscription(logical_slot)) {
+            m_diag.bind_ok = 0u;
+            return false;
+        }
+        if (!EnsureDdsSubscription(logical_slot)) {
+            m_diag.bind_ok = 0u;
+            return false;
+        }
+        {
+            // Bind this scoped WDS client to the verified logical subscription (1=Primary, 2=Secondary).
+            QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsBindSubscription);
+            const uint32_t wds_subs = (logical_slot == 0u) ? qmi_k::kWdsSubsPrimary : qmi_k::kWdsSubsSecondary;
+            qb.AddU32(0x01u, wds_subs);
+            if (!CallQmiScopedOk(qmi_k::kSvcWds, scope, qmi_k::kWdsBindSubscription, qb)) {
+                m_diag.bind_ok = 0u;
+                return false;
+            }
+        }
         {
             QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsBindMuxDataPort);
             uint8_t ep[8];
@@ -2471,26 +2815,36 @@ private:
         return out_handle != 0u;
     }
 
-    void DeactivateSession(uint32_t sid) noexcept {
-        if (sid >= kMaxSessions) return;
+    bool DeactivateSession(uint32_t sid) noexcept {
+        if (sid >= kMaxSessions) return false;
         SessionState& s = m_sessions[sid];
+        bool ok = true;
         if (s.pkt_handle_v4 != 0u) {
             QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsStopNetwork);
             qb.AddU32(0x01u, s.pkt_handle_v4);
-            (void)CallQmiScopedOk(qmi_k::kSvcWds, WdsScope(sid, 4u), qmi_k::kWdsStopNetwork, qb);
+            if (CallQmiScopedOk(qmi_k::kSvcWds, WdsScope(sid, 4u), qmi_k::kWdsStopNetwork, qb)) {
+                s.pkt_handle_v4 = 0u;
+            } else {
+                ok = false;
+            }
         }
         if (s.pkt_handle_v6 != 0u) {
             QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsStopNetwork);
             qb.AddU32(0x01u, s.pkt_handle_v6);
-            (void)CallQmiScopedOk(qmi_k::kSvcWds, WdsScope(sid, 6u), qmi_k::kWdsStopNetwork, qb);
+            if (CallQmiScopedOk(qmi_k::kSvcWds, WdsScope(sid, 6u), qmi_k::kWdsStopNetwork, qb)) {
+                s.pkt_handle_v6 = 0u;
+            } else {
+                ok = false;
+            }
         }
         const bool was_active = s.active;
-        s.active = false;
-        s.pkt_handle_v4 = 0u;
-        s.pkt_handle_v6 = 0u;
-        if (was_active && m_session_cb) {
-            m_session_cb(m_session_ctx, sid, false, 0ULL, 0ULL, kDefaultMtu);
+        if (s.pkt_handle_v4 == 0u && s.pkt_handle_v6 == 0u) {
+            s.active = false;
+            if (was_active && m_session_cb) {
+                m_session_cb(m_session_ctx, sid, false, 0ULL, 0ULL, kDefaultMtu);
+            }
         }
+        return ok;
     }
 
     uint32_t WriteConnectInfo(uint32_t sid, uint8_t* dst, size_t cap, size_t& out_len) noexcept {
@@ -2700,7 +3054,16 @@ private:
         }
     }
 
+    void BindControlWdsToActiveSub() noexcept {
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsBindSubscription);
+        const uint32_t wds_subs =
+            (m_active_logical_slot == 0u) ? qmi_k::kWdsSubsPrimary : qmi_k::kWdsSubsSecondary;
+        qb.AddU32(0x01u, wds_subs);
+        (void)CallQmiOk(qmi_k::kSvcWds, qmi_k::kWdsBindSubscription, qb);
+    }
+
     void RefreshLteAttachCacheFromProfile1() noexcept {
+        BindControlWdsToActiveSub();
         QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsGetProfileSettings);
         const uint8_t prof_id[2] = {qmi_k::kWdsProfileType3gpp, 1u};
         qb.AddTlv(0x01u, prof_id, sizeof(prof_id));
@@ -2809,7 +3172,8 @@ private:
         }
         if (!have_chosen) return status::kInvalidParameters;
 
-        // Write 3GPP Profile 1 via WDS_MODIFY_PROFILE_SETTINGS (0x01:0x28).
+        // Write 3GPP Profile 1 for the active subscription via WDS_MODIFY_PROFILE_SETTINGS (0x01:0x28).
+        BindControlWdsToActiveSub();
         QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWdsModifyProfile);
         const uint8_t prof_id[2] = {qmi_k::kWdsProfileType3gpp, 1u};
         qb.AddTlv(0x01u, prof_id, sizeof(prof_id));
@@ -2896,7 +3260,33 @@ private:
         return status::kSuccess;
     }
 
+    void WipeAttachCache() noexcept {
+        memset(&m_attach_cache, 0, sizeof(m_attach_cache));
+        m_attach_cache.ip_type = ip_type::kIpv4v6;
+        m_attach_cache.source = 1u;
+    }
+
     uint32_t QuerySlotMappings(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        if (m_slot_mapping_unknown) {
+            // Re-verify actual hardware slot state before reporting a mapping; refuse to report stale state.
+            bool is_active = false;
+            uint8_t logical_zero_based = 0u;
+            bool out_of_range = false;
+            if (ResolvePhysicalSlotStatus(m_active_slot, is_active, logical_zero_based, out_of_range) && is_active) {
+                m_active_logical_slot = logical_zero_based;
+                m_slot_mapping_unknown = false;
+            } else {
+                const uint32_t other = (m_active_slot == 0u) ? 1u : 0u;
+                if (ResolvePhysicalSlotStatus(other, is_active, logical_zero_based, out_of_range) && is_active) {
+                    m_active_slot = other;
+                    m_active_logical_slot = logical_zero_based;
+                    m_slot_mapping_unknown = false;
+                } else {
+                    out_len = 0u;
+                    return status::kFailure;
+                }
+            }
+        }
         // MBIM_MS_DEVICE_SLOT_MAPPING_INFO: MapCount(0)=1, OlOffset(4)=12, OlSize(8)=4, SlotIndex(12).
         InfoBufWriter w(dst, cap, 16u);
         w.PutU32(0u, 1u);
@@ -2908,26 +3298,240 @@ private:
         return status::kSuccess;
     }
 
+    bool ResolvePhysicalSlotStatus(uint32_t phys_slot, bool& out_is_active,
+                                   uint8_t& out_logical_zero_based,
+                                   bool& out_slot_out_of_range) noexcept {
+        out_is_active = false;
+        out_logical_zero_based = 0u;
+        out_slot_out_of_range = false;
+
+        QmiBuilder sqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kUimGetSlotsStatus);
+        size_t rlen = 0;
+        uint16_t res = 0, err = 0;
+        if (!CallQmi(qmi_k::kSvcUim, qmi_k::kUimGetSlotsStatus, sqb, rlen, res, err) || res != 0u) {
+            return false;
+        }
+        QmiTlv t{};
+        if (!QmiFindTlv(m_resp, rlen, 0x10u, t) || t.len < 1u) {
+            return false;
+        }
+        const uint8_t num_slots = t.data[0];
+        if (phys_slot >= num_slots) {
+            out_slot_out_of_range = true;
+            return false;
+        }
+        size_t pos = 1u;
+        for (uint8_t i = 0; i < num_slots; ++i) {
+            if (t.len - pos < 10u) return false;
+            pos += 4u;  // physical_card_status
+            const uint32_t slot_st = LoadU32(t.data + pos);
+            pos += 4u;
+            const uint8_t logical_1based = t.data[pos++];
+            const uint8_t iccid_len = t.data[pos++];
+            if (t.len - pos < iccid_len) return false;
+            pos += iccid_len;
+            if (i == phys_slot) {
+                if (slot_st == 1u) {
+                    if (logical_1based < 1u || logical_1based > 2u) return false;
+                    out_is_active = true;
+                    out_logical_zero_based = static_cast<uint8_t>(logical_1based - 1u);
+                    return true;
+                }
+                if (slot_st == 0u) {
+                    out_is_active = false;
+                    out_logical_zero_based = 0u;
+                    return true;
+                }
+                return false;  // Malformed physical_slot_status
+            }
+        }
+        return false;
+    }
+
+    bool QueryCurrentDds(uint32_t& out_dds) noexcept {
+        out_dds = 0u;
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kDsdGetCurrentDds);
+        size_t rlen = 0;
+        uint16_t res = 0, err = 0;
+        if (!CallQmi(qmi_k::kSvcDsd, qmi_k::kDsdGetCurrentDds, qb, rlen, res, err) || res != 0u) {
+            return false;
+        }
+        QmiTlv t{};
+        if (!QmiFindTlv(m_resp, rlen, 0x10u, t) || t.len != 4u) {
+            return false;
+        }
+        out_dds = LoadU32(t.data);
+        return out_dds == qmi_k::kDsdSubsPrimary || out_dds == qmi_k::kDsdSubsSecondary;
+    }
+
+    bool EnsureDdsSubscription(uint8_t logical_zero_based) noexcept {
+        const uint32_t want_dds = (logical_zero_based == 0u) ? qmi_k::kDsdSubsPrimary : qmi_k::kDsdSubsSecondary;
+        uint32_t cur_dds = 0u;
+        if (QueryCurrentDds(cur_dds) && cur_dds == want_dds) {
+            return true;
+        }
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kDsdSwitchDds);
+        qb.AddU32(0x01u, want_dds);
+        qb.AddU32(0x10u, qmi_k::kDsdSwitchPermanent);
+        if (!CallQmiOk(qmi_k::kSvcDsd, qmi_k::kDsdSwitchDds, qb)) {
+            return false;
+        }
+        // DSD_SWITCH_DDS completes asynchronously on SM7325 MPSS (typically ~0.5-1.5s);
+        // poll DSD_GET_CURRENT_DDS until MPSS confirms the new DDS.
+        for (unsigned poll = 0; poll < 15u; ++poll) {
+            if (QueryCurrentDds(cur_dds) && cur_dds == want_dds) {
+                return true;
+            }
+            m_qmi.SleepMs(200u);
+        }
+        return false;
+    }
+
+    bool VerifyActiveLogicalSubscription(uint8_t& out_logical_zero_based) noexcept {
+        if (m_slot_mapping_unknown) {
+            return false;
+        }
+        bool is_active = false;
+        uint8_t resolved = 0u;
+        bool out_of_range = false;
+        if (!ResolvePhysicalSlotStatus(m_active_slot, is_active, resolved, out_of_range) || !is_active) {
+            return false;
+        }
+        m_active_logical_slot = resolved;
+        out_logical_zero_based = resolved;
+        return true;
+    }
+
+    void ReconcileAfterFailedSwitch(uint32_t prev_slot, uint32_t attempted_slot) noexcept {
+        // Always wipe cached SIM attach credentials whenever a physical remap occurred.
+        WipeAttachCache();
+
+        // Attempt to roll back physical remap to prev_slot on logical slot 1.
+        QmiBuilder rb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kUimSwitchSlot);
+        rb.AddU8(0x01u, 1u);
+        rb.AddU32(0x02u, prev_slot + 1u);
+        (void)CallQmiOk(qmi_k::kSvcUim, qmi_k::kUimSwitchSlot, rb);
+
+        // Reconcile m_active_slot / m_active_logical_slot with actual hardware slot status;
+        // if BOTH reconciliation reads fail, mark mapping unknown so QuerySlotMappings/PIN/data
+        // never use or report a stale slot until re-verified!
+        bool is_active = false;
+        uint8_t logical_zero_based = 0u;
+        bool out_of_range = false;
+        if (ResolvePhysicalSlotStatus(prev_slot, is_active, logical_zero_based, out_of_range) && is_active) {
+            m_active_slot = prev_slot;
+            m_active_logical_slot = logical_zero_based;
+            m_slot_mapping_unknown = false;
+            return;
+        }
+        if (ResolvePhysicalSlotStatus(attempted_slot, is_active, logical_zero_based, out_of_range) && is_active) {
+            m_active_slot = attempted_slot;
+            m_active_logical_slot = logical_zero_based;
+            m_slot_mapping_unknown = false;
+            return;
+        }
+        m_slot_mapping_unknown = true;
+    }
+
     uint32_t SetSlotMappings(const uint8_t* info, size_t info_len,
                              uint8_t* dst, size_t cap, size_t& out_len) noexcept {
-        if (!info || info_len < 12u) return status::kInvalidParameters;
+        auto fail_with_current = [&](uint32_t err_st) noexcept -> uint32_t {
+            if (m_slot_mapping_unknown) {
+                out_len = 0u;
+            } else {
+                (void)QuerySlotMappings(dst, cap, out_len);
+            }
+            return err_st;
+        };
+
+        if (!info || info_len < 12u) return fail_with_current(status::kInvalidParameters);
         const uint32_t map_count = LoadU32(info + 0u);
-        if (map_count != 1u) return status::kInvalidParameters;
+        if (map_count != 1u) return fail_with_current(status::kInvalidParameters);
         const uint32_t off = LoadU32(info + 4u);
         const uint32_t sz = LoadU32(info + 8u);
-        if (!ValidateOlPair(info_len, off, sz) || sz != 4u) return status::kInvalidParameters;
+        if (!ValidateOlPair(info_len, off, sz) || sz != 4u) return fail_with_current(status::kInvalidParameters);
         const uint32_t target_slot = LoadU32(info + off);
-        if (target_slot >= 2u) return status::kInvalidParameters;
+        if (target_slot >= 2u) return fail_with_current(status::kInvalidParameters);
 
-        // On DSDS modems (both physical slots already active as logical slots 1 & 2),
-        // QMI_UIM_SWITCH_SLOT can return an error because the target physical slot is already
-        // mapped to logical slot 2. Try QMI_UIM_SWITCH_SLOT best-effort (for DSSA / single-logical
-        // modems), and switch our active logical slot selection (m_active_slot) cleanly either way.
-        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kUimSwitchSlot);
-        qb.AddU8(0x01u, 1u);                    // logical_slot = 1 (1-based)
-        qb.AddU32(0x10u, target_slot + 1u);     // physical_slot = 1 or 2 (1-based)
-        (void)CallQmiOk(qmi_k::kSvcUim, qmi_k::kUimSwitchSlot, qb);
+        // Tear down any active data sessions on the previous subscription before switching slots.
+        if (target_slot != m_active_slot) {
+            for (uint32_t s = 0u; s < kMaxSessions; ++s) {
+                if (m_sessions[s].active && !DeactivateSession(s)) {
+                    return fail_with_current(status::kFailure);
+                }
+            }
+        }
+
+        // Query UIM_GET_SLOTS_STATUS (0x0047) strictly (fail closed on QMI error or malformed TLV)
+        // to learn whether target_slot is already active and which logical subscription it occupies.
+        bool is_active = false;
+        uint8_t target_logical = 0u;
+        bool out_of_range = false;
+        if (!ResolvePhysicalSlotStatus(target_slot, is_active, target_logical, out_of_range)) {
+            return fail_with_current(out_of_range ? status::kInvalidParameters : status::kFailure);
+        }
+
+        bool did_phys_remap = false;
+        if (!is_active) {
+            // Binary-verified SM7325 UIM IDL: QMI_UIM_SWITCH_SLOT = 0x0046,
+            //   TLV 0x01 u8 logical_slot (1-based), TLV 0x02 u32 physical_slot (1-based).
+            QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kUimSwitchSlot);
+            qb.AddU8(0x01u, 1u);
+            qb.AddU32(0x02u, target_slot + 1u);
+            if (!CallQmiOk(qmi_k::kSvcUim, qmi_k::kUimSwitchSlot, qb)) {
+                return fail_with_current(status::kFailure);
+            }
+            did_phys_remap = true;
+            // Re-verify the post-remap logical slot (remapping onto logical 1 means Primary=0!).
+            if (!ResolvePhysicalSlotStatus(target_slot, is_active, target_logical, out_of_range) || !is_active) {
+                ReconcileAfterFailedSwitch(m_active_slot, target_slot);
+                return fail_with_current(status::kFailure);
+            }
+        }
+
+        // Bind the NAS control port to the verified logical subscription (0=Primary, 1=Secondary).
+        {
+            QmiBuilder nqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasBindSubscription);
+            nqb.AddU8(0x01u, target_logical);
+            if (!CallQmiOk(qmi_k::kSvcNas, qmi_k::kNasBindSubscription, nqb)) {
+                if (did_phys_remap) {
+                    ReconcileAfterFailedSwitch(m_active_slot, target_slot);
+                }
+                return fail_with_current(status::kFailure);
+            }
+        }
+
+        // Move the Default Data Subscription (DDS) to the target logical subscription via
+        // QMI_DSD_SWITCH_DDS (0x004E) so WDS_START_NETWORK_INTERFACE succeeds on DSDS SIM2!
+        if (!EnsureDdsSubscription(target_logical)) {
+            // Roll back NAS bind (and physical remap if performed) so state stays consistent.
+            if (!m_slot_mapping_unknown) {
+                QmiBuilder rb_nas(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasBindSubscription);
+                rb_nas.AddU8(0x01u, m_active_logical_slot);
+                (void)CallQmiOk(qmi_k::kSvcNas, qmi_k::kNasBindSubscription, rb_nas);
+            }
+            if (did_phys_remap) {
+                ReconcileAfterFailedSwitch(m_active_slot, target_slot);
+            }
+            return fail_with_current(status::kFailure);
+        }
+
+        const bool slot_changed = (target_slot != m_active_slot);
         m_active_slot = target_slot;
+        m_active_logical_slot = target_logical;
+        m_slot_mapping_unknown = false;
+        m_last_ind_reg_state = reg_state::kUnknown;
+        m_last_ind_pkt_state = pkt_state::kDetached;
+        m_last_ind_rssi = 99u;
+        m_last_ind_home_ok = false;
+        BindControlWdsToActiveSub();
+        WipeAttachCache();
+
+        // Notify WwanSvc: emit NotInitialized -> Initialized (new IMSI/ICCID) on slot change so
+        // WwanSvc flushes the previous SIM's cached profile/APN and auto-switches to the new SIM's profile!
+        QueueIndications((slot_changed ? ind_bit::kSubscriberReset : 0u) |
+                         ind_bit::kSubscriberReady | ind_bit::kHomeProvider |
+                         ind_bit::kRegisterState | ind_bit::kPacketService | ind_bit::kSignalState);
         return QuerySlotMappings(dst, cap, out_len);
     }
 
@@ -3016,10 +3620,10 @@ private:
         const size_t end = t.len;
         const uint16_t idx_gw_pri = LoadU16(p + 0u);
         const uint16_t idx_gw_sec = LoadU16(p + 4u);
-        const uint16_t idx_gw = (m_active_slot == 0u) ? idx_gw_pri : idx_gw_sec;
+        const uint16_t idx_gw = (m_active_logical_slot == 0u) ? idx_gw_pri : idx_gw_sec;
         const uint8_t num_cards = p[8u];
         size_t pos = 9u;
-        const uint8_t target_card = (idx_gw == 0xFFFFu) ? static_cast<uint8_t>(m_active_slot)
+        const uint8_t target_card = (idx_gw == 0xFFFFu) ? static_cast<uint8_t>(m_active_logical_slot)
                                                         : static_cast<uint8_t>((idx_gw >> 8) & 0xFFu);
         const uint8_t target_app = (idx_gw == 0xFFFFu) ? 0u : static_cast<uint8_t>(idx_gw & 0xFFu);
 
@@ -3137,12 +3741,19 @@ private:
     bool m_opened = false;
     uint32_t m_max_control_transfer = kMaxControlTransfer;
     uint32_t m_active_slot = 0u;
+    uint8_t m_active_logical_slot = 0u;
+    bool m_slot_mapping_unknown = false;
     uint16_t m_next_txn = 1u;
     bool m_data_port_opened = false;
     uint32_t m_sig_interval = 0u;
     uint32_t m_rssi_threshold = 0u;
     uint32_t m_err_threshold = 0u;
     uint32_t m_last_ready_state = ready_state::kNotInitialized;
+    uint32_t m_last_ind_reg_state = reg_state::kUnknown;
+    uint32_t m_last_ind_pkt_state = pkt_state::kDetached;
+    uint32_t m_last_ind_rssi = 99u;
+    bool m_last_ind_home_ok = false;
+    uint8_t m_last_ind_op_mode = 0xFFu;
     uint32_t m_pending_ind_mask = 0u;
     LteAttachContextCache m_attach_cache{};
     EngineDiag m_diag{};
@@ -3152,7 +3763,7 @@ private:
     void* m_session_ctx = nullptr;
 
     uint8_t m_req[512] = {};
-    uint8_t m_resp[2048] = {};
+    uint8_t m_resp[4096] = {};
 };
 
 }  // namespace epi::modem::mbim_map

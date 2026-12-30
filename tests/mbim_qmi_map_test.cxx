@@ -34,11 +34,20 @@ static_assert(mm::qmi_k::kDmsGetOpMode == qmi::msg::kDmsGetOperatingMode);
 static_assert(mm::qmi_k::kDmsSetOpMode == qmi::msg::kDmsSetOperatingMode);
 static_assert(mm::qmi_k::kUimGetCardStatus == qmi::msg::kUimGetCardStatus);
 static_assert(mm::qmi_k::kUimGetSlotsStatus == qmi::msg::kUimGetSlotsStatus);
+static_assert(mm::pin_type::kPuk1 == 11u);
+static_assert(mm::pin_type::kPuk2 == 12u);
+static_assert(mm::qmi_k::kUimSwitchSlot == 0x0046u);
 static_assert(mm::qmi_k::kUimSwitchSlot == qmi::msg::kUimSwitchSlot);
+static_assert(mm::qmi_k::kNasNetworkScan == qmi::msg::kNasNetworkScan);
+static_assert(mm::qmi_k::kNasInitiateNetworkRegister == qmi::msg::kNasInitiateNetworkRegister);
 static_assert(mm::qmi_k::kNasGetServingSystem == qmi::msg::kNasGetServingSystem);
 static_assert(mm::qmi_k::kNasGetHomeNetwork == qmi::msg::kNasGetHomeNetwork);
+static_assert(mm::qmi_k::kNasBindSubscription == qmi::msg::kNasBindSubscription);
 static_assert(mm::qmi_k::kNasGetSignalInfo == qmi::msg::kNasGetSignalInfo);
+static_assert(mm::qmi_k::kDsdSwitchDds == qmi::msg::kDsdSwitchDds);
+static_assert(mm::qmi_k::kDsdGetCurrentDds == qmi::msg::kDsdGetCurrentDds);
 static_assert(mm::qmi_k::kWdsBindMuxDataPort == qmi::msg::kWdsBindMuxDataPort);
+static_assert(mm::qmi_k::kWdsBindSubscription == qmi::msg::kWdsBindSubscription);
 static_assert(mm::qmi_k::kWdsStartNetwork == qmi::msg::kWdsStartNetworkInterface);
 static_assert(mm::qmi_k::kWdsStopNetwork == qmi::msg::kWdsStopNetworkInterface);
 static_assert(mm::qmi_k::kWdsModifyProfile == qmi::msg::kWdsModifyProfileSettings);
@@ -134,6 +143,27 @@ public:
     uint32_t scoped_call_count = 0;
     uint32_t scoped_non_wds_count = 0;
     uint32_t wds_scopes_seen_mask = 0;
+    uint8_t last_nas_bound_sub = 0xFFu;
+    uint32_t nas_bind_calls = 0;
+    uint8_t last_reg_action = 0;
+    uint16_t last_reg_mcc = 0;
+    uint16_t last_reg_mnc = 0;
+    uint8_t last_reg_rat = 0;
+    uint32_t last_wds_bound_sub[32] = {};
+    bool slot1_active_dsds = false;
+    bool fail_slots_status = false;
+    uint32_t fail_slots_status_after_calls = 0;  // if >0, fail GetSlotsStatus once slots_status_calls >= threshold
+    uint32_t slots_status_calls = 0;
+    bool malformed_slots_status = false;
+    bool fail_wds_get_profile = false;
+    bool fail_nas_bind = false;
+    bool fail_wds_bind = false;
+    bool fail_dds_switch = false;
+    bool fail_second_uim_switch = false;
+    uint32_t current_dds = 1u;  // 1=Primary, 2=Secondary
+    uint32_t dds_switch_calls = 0;
+    uint32_t uim_switch_calls = 0;
+    uint8_t last_pin_gw_sess = 0xFFu;
 
     void SleepMs(uint32_t) noexcept override { ++sleep_calls; }
 
@@ -171,9 +201,9 @@ public:
         } else if (service_id == qmi::svc::kUim) {
             out = HandleUim(msg_id, txn, rmv);
         } else if (service_id == qmi::svc::kNas) {
-            out = HandleNas(msg_id, txn);
+            out = HandleNas(msg_id, txn, rmv);
         } else if (service_id == qmi::svc::kDsd) {
-            out = HandleDsd(msg_id, txn);
+            out = HandleDsd(msg_id, txn, rmv);
         } else if (service_id == qmi::svc::kWds) {
             out = HandleWds(msg_id, txn, rmv);
         } else if (service_id == qmi::svc::kWda || service_id == qmi::svc::kDpm) {
@@ -284,23 +314,47 @@ private:
             return b.AddSuccess().AddTlv(0x10, cr, 2).AddTlv(0x11, rr).Finish();
         }
         if (msg_id == qmi::msg::kUimGetSlotsStatus) {
+            ++slots_status_calls;
+            if (fail_slots_status ||
+                (fail_slots_status_after_calls > 0u && slots_status_calls > fail_slots_status_after_calls)) {
+                return b.AddFailure(qmi::err::kInternal).Finish();
+            }
+            if (malformed_slots_status) {
+                std::vector<uint8_t> bad = {2, 2, 0, 0};  // Truncated TLV 0x10
+                return b.AddSuccess().AddTlv(0x10, bad).Finish();
+            }
             // 2 physical slots (real SM7325 QMI uint32 card_status + uint32 slot_status + u8 logical + u8 iccid_len):
-            // slot 0 Present(2)+Active(1)+logical=1, slot 1 Absent(1)+Inactive(0)+logical=0.
+            const uint8_t s0_act  = (slot1_active_dsds || active_phys_slot == 1u) ? 1u : 0u;
+            const uint8_t s0_log  = s0_act ? 1u : 0u;
+            const uint8_t s1_card = (slot1_active_dsds || active_phys_slot == 2u) ? 2u : 1u;
+            const uint8_t s1_act  = (slot1_active_dsds || active_phys_slot == 2u) ? 1u : 0u;
+            const uint8_t s1_log  = slot1_active_dsds ? 2u : ((active_phys_slot == 2u) ? 1u : 0u);
             std::vector<uint8_t> st = {
                 2,
-                2, 0, 0, 0,  1, 0, 0, 0,  1, 0,
-                1, 0, 0, 0,  0, 0, 0, 0,  0, 0
+                2, 0, 0, 0,  s0_act, 0, 0, 0,  s0_log, 0,
+                s1_card, 0, 0, 0,  s1_act, 0, 0, 0,  s1_log, 0
             };
             return b.AddSuccess().AddTlv(0x10, st).Finish();
         }
         if (msg_id == qmi::msg::kUimSwitchSlot) {
-            const auto* ps = req.FindTlv(0x10);
+            const auto* ls = req.FindTlv(0x01);
+            const auto* ps = req.FindTlv(0x02);
+            uint8_t log_slot = 0;
             uint32_t phys = 0;
-            if (!ps || !ps->AsU32(phys) || phys < 1 || phys > 2) return b.AddFailure(qmi::err::kInvalidArg).Finish();
+            if (!ls || !ls->AsU8(log_slot) || log_slot < 1 ||
+                !ps || !ps->AsU32(phys) || phys < 1 || phys > 2) {
+                return b.AddFailure(qmi::err::kInvalidArg).Finish();
+            }
+            if (fail_second_uim_switch && uim_switch_calls >= 1u) {
+                ++uim_switch_calls;
+                return b.AddFailure(qmi::err::kInternal).Finish();
+            }
             active_phys_slot = static_cast<uint8_t>(phys);
+            ++uim_switch_calls;
             return b.AddSuccess().Finish();
         }
         if (msg_id == qmi::msg::kUimVerifyPin) {
+            if (const auto* s = req.FindTlv(0x01); s && s->length >= 1) last_pin_gw_sess = s->data[0];
             const auto* info = req.FindTlv(0x02);
             if (!info || info->length < 2) return b.AddFailure(qmi::err::kInvalidArg).Finish();
             const std::string pin(reinterpret_cast<const char*>(info->data + 2), info->data[1]);
@@ -329,8 +383,45 @@ private:
         return b.AddFailure(qmi::err::kNotSupported).Finish();
     }
 
-    std::vector<uint8_t> HandleNas(uint16_t msg_id, uint16_t txn) {
+    std::vector<uint8_t> HandleNas(uint16_t msg_id, uint16_t txn, const qmi::MessageView& req) {
         qmi::MessageBuilder b(qmi::kFlagResponse, txn, msg_id);
+        if (msg_id == qmi::msg::kNasBindSubscription) {
+            if (fail_nas_bind) return b.AddFailure(qmi::err::kInternal).Finish();
+            const auto* st = req.FindTlv(0x01);
+            uint8_t sv = 0xFFu;
+            if (!st || !st->AsU8(sv) || sv > 2u) return b.AddFailure(qmi::err::kInvalidArg).Finish();
+            last_nas_bound_sub = sv;
+            ++nas_bind_calls;
+            return b.AddSuccess().Finish();
+        }
+        if (msg_id == qmi::msg::kNasNetworkScan) {
+            // 2 visible 3GPP networks: 440-20 SoftBank (Current+Home), 440-51 KDDI (Available)
+            std::vector<uint8_t> t10;
+            t10.push_back(2); t10.push_back(0);  // count = 2
+            auto push_net = [&](uint16_t mcc, uint16_t mnc, uint8_t st, const char* nm) {
+                t10.push_back(static_cast<uint8_t>(mcc & 0xFF)); t10.push_back(static_cast<uint8_t>(mcc >> 8));
+                t10.push_back(static_cast<uint8_t>(mnc & 0xFF)); t10.push_back(static_cast<uint8_t>(mnc >> 8));
+                t10.push_back(st);
+                const uint8_t n = static_cast<uint8_t>(std::strlen(nm));
+                t10.push_back(n);
+                t10.insert(t10.end(), nm, nm + n);
+            };
+            push_net(440, 20, 0x06, "SoftBank");  // Current(2) | Home(1<<2)
+            push_net(440, 51, 0x01, "KDDI");      // Available(1)
+            return b.AddSuccess().AddTlv(0x10, t10).Finish();
+        }
+        if (msg_id == qmi::msg::kNasInitiateNetworkRegister) {
+            const auto* act = req.FindTlv(0x01);
+            if (!act || !act->AsU8(last_reg_action)) return b.AddFailure(qmi::err::kInvalidArg).Finish();
+            if (last_reg_action == 2u) {
+                const auto* man = req.FindTlv(0x10);
+                if (!man || man->length < 5u) return b.AddFailure(qmi::err::kInvalidArg).Finish();
+                last_reg_mcc = qmi::LoadU16(man->data + 0);
+                last_reg_mnc = qmi::LoadU16(man->data + 2);
+                last_reg_rat = man->data[4];
+            }
+            return b.AddSuccess().Finish();
+        }
         if (msg_id == qmi::msg::kNasGetHomeNetwork) {
             const std::string& name = home_net_name;
             std::vector<uint8_t> hn(5 + name.size());
@@ -376,7 +467,7 @@ private:
         return b.AddFailure(qmi::err::kNotSupported).Finish();
     }
 
-    std::vector<uint8_t> HandleDsd(uint16_t msg_id, uint16_t txn) {
+    std::vector<uint8_t> HandleDsd(uint16_t msg_id, uint16_t txn, const qmi::MessageView& req) {
         qmi::MessageBuilder b(qmi::kFlagResponse, txn, msg_id);
         if (msg_id == mm::qmi_k::kDsdGetSystemStatus) {
             uint8_t d[17] = {};
@@ -386,11 +477,33 @@ private:
             qmi::StoreU64(d + 9, dsd_so_mask);
             return b.AddSuccess().AddTlv(0x10, d, sizeof(d)).Finish();
         }
+        if (msg_id == mm::qmi_k::kDsdGetCurrentDds) {
+            return b.AddSuccess().AddU32(0x10, current_dds).AddU32(0x11, 0u).Finish();
+        }
+        if (msg_id == mm::qmi_k::kDsdSwitchDds) {
+            if (fail_dds_switch) return b.AddFailure(qmi::err::kInternal).Finish();
+            const auto* s = req.FindTlv(0x01);
+            uint32_t sub = 0;
+            if (!s || !s->AsU32(sub) || (sub != 1u && sub != 2u)) {
+                return b.AddFailure(qmi::err::kInvalidArg).Finish();
+            }
+            current_dds = sub;
+            ++dds_switch_calls;
+            return b.AddSuccess().Finish();
+        }
         return b.AddFailure(qmi::err::kNotSupported).Finish();
     }
 
     std::vector<uint8_t> HandleWds(uint16_t msg_id, uint16_t txn, const qmi::MessageView& req) {
         qmi::MessageBuilder b(qmi::kFlagResponse, txn, msg_id);
+        if (msg_id == qmi::msg::kWdsBindSubscription) {
+            if (fail_wds_bind) return b.AddFailure(qmi::err::kInternal).Finish();
+            const auto* st = req.FindTlv(0x01);
+            uint32_t sv = 0;
+            if (!st || !st->AsU32(sv) || sv < 1u || sv > 3u) return b.AddFailure(qmi::err::kInvalidArg).Finish();
+            last_wds_bound_sub[active_scope] = sv;
+            return b.AddSuccess().Finish();
+        }
         if (msg_id == qmi::msg::kWdsBindMuxDataPort) {
             const auto* mx = req.FindTlv(0x11);
             if (!mx || !mx->AsU8(last_bound_mux)) return b.AddFailure(qmi::err::kInvalidArg).Finish();
@@ -415,6 +528,7 @@ private:
             return b.AddSuccess().Finish();
         }
         if (msg_id == qmi::msg::kWdsGetProfileSettings) {
+            if (fail_wds_get_profile) return b.AddFailure(qmi::err::kInternal).Finish();
             b.AddSuccess();
             b.AddString(0x10, "prof1", false);
             b.AddU8(0x11, prof1_pdp);
@@ -551,7 +665,7 @@ EPI_TEST(FullWwanSvcBringupSequence) {
         CHECK_EQ(dv.status, mbim::status::kSuccess);
         CHECK_EQ(qmi::LoadU32(dv.info_buf + 0), 4u);
         CHECK_EQ(qmi::LoadU32(dv.info_buf + 4), 0u);  // MaxDssSessions
-        const uint32_t expected_counts[4] = {12u, 1u, 5u, 2u};
+        const uint32_t expected_counts[4] = {13u, 1u, 5u, 2u};
         for (uint32_t i = 0; i < 4; ++i) {
             const uint32_t off = qmi::LoadU32(dv.info_buf + 8 + i * 8);
             const uint32_t sz = qmi::LoadU32(dv.info_buf + 12 + i * 8);
@@ -703,6 +817,7 @@ EPI_TEST(FullWwanSvcBringupSequence) {
         mbim::CommandDoneView dv{};
         CHECK(mbim::DecodeCommandDone(resp.data(), resp.size(), dv));
         CHECK_EQ(dv.status, mbim::status::kSuccess);
+        CHECK_EQ(dv.info_len, 28u);  // MBIMEx 2.0 MBIM_SIGNAL_STATE_INFO_V2
         mbim::SignalState ss{};
         CHECK(mbim::DecodeSignalState(dv.info_buf, dv.info_len, ss));
         CHECK_EQ(ss.rssi, mm::RsrpToMbimRssi(-85));
@@ -1568,6 +1683,297 @@ EPI_TEST(ControlCallsUseControlPortNotWdsScope) {
     CHECK_EQ(cdv3.status, 0u);
     CHECK(eng.GetSession(1u).active);
     CHECK_EQ(eng.GetSession(1u).ip_type, mm::ip_type::kIpv4AndIpv6);
+}
+
+EPI_TEST(DualSimSlotSwitchBindsNasAndWds) {
+    MockQmi mock;
+    mock.op_mode = 0;
+    mm::MbimQmiEngine eng(mock, mm::kMbimExVersion20);
+    auto open = mbim::EncodeOpenMsg(1, 4096);
+    uint8_t obuf[64];
+    size_t olen = 0;
+    CHECK(eng.HandleMessage(open.data(), open.size(), obuf, sizeof(obuf), olen));
+
+    // Activate SessionId=0 on SIM1 (slot 0) -> WDS_BIND_SUBSCRIPTION(1 = Primary)
+    uint8_t cbuf[128] = {};
+    mm::InfoBufWriter cw(cbuf, sizeof(cbuf), 60u);
+    cw.PutU32(0u, 0u);
+    cw.PutU32(4u, 1u);
+    cw.AppendAsciiUtf16Le(8u, "sim1.apn");
+    cw.AppendAsciiUtf16Le(16u, "");
+    cw.AppendAsciiUtf16Le(24u, "");
+    cw.PutU32(32u, 0u);
+    cw.PutU32(36u, 0u);
+    cw.PutU32(40u, 3u);
+    cw.PutBytes(44u, mm::kUuidContextInternet, mm::kUuidSize);
+    CHECK(cw.Ok());
+    std::vector<uint8_t> cinfo(cbuf, cbuf + cw.Size());
+    auto cresp = SendCmd(eng, 2, mbim::kUuidBasicConnect, mm::cid::kConnect, mbim::kCommandTypeSet, cinfo);
+    mbim::CommandDoneView dv{};
+    CHECK(mbim::DecodeCommandDone(cresp.data(), cresp.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK(eng.GetSession(0u).active);
+    CHECK_EQ(mock.last_wds_bound_sub[0], 1u);  // v4 scope bound to Primary (1)
+    CHECK_EQ(mock.last_wds_bound_sub[1], 1u);  // v6 scope bound to Primary (1)
+
+    // Switch slot 0 -> 1 via MBIM_CID_MS_DEVICE_SLOT_MAPPINGS (DSDS: slot 1 already active -> no UIM_SWITCH_SLOT!)
+    mock.slot1_active_dsds = true;
+    std::vector<uint8_t> sm(16, 0);
+    qmi::StoreU32(sm.data() + 0, 1u);   // MapCount=1
+    qmi::StoreU32(sm.data() + 4, 12u);  // Offset=12
+    qmi::StoreU32(sm.data() + 8, 4u);   // Size=4
+    qmi::StoreU32(sm.data() + 12, 1u);  // SlotIndex=1 (SIM2)
+    mbim::Uuid ms_ext_uuid{};
+    std::memcpy(ms_ext_uuid.data(), mm::kUuidMsBasicConnectExt, 16u);
+    auto sresp = SendCmd(eng, 3, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sresp.data(), sresp.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    CHECK_EQ(mock.uim_switch_calls, 0u);  // DSDS slot 1 already active -> must not call UIM_SWITCH_SLOT
+    CHECK(!eng.GetSession(0u).active);    // Previous session deactivated cleanly
+    CHECK_EQ(mock.nas_bind_calls, 1u);
+    CHECK_EQ(mock.last_nas_bound_sub, uint8_t(1));  // NAS_SECONDARY_SUBSCRIPTION_V01 = 1
+    CHECK_EQ(mock.dds_switch_calls, 1u);
+    CHECK_EQ(mock.current_dds, 2u);                 // DSD_SECONDARY_SUBS_V01 = 2
+    CHECK(eng.HasPendingIndication());
+
+    // Drain all 6 unsolicited indications queued by slot switch (NotInitialized -> Initialized + Home + Reg + Pkt + Sig)
+    uint8_t ibuf[1024];
+    size_t ilen = 0;
+    uint32_t ind_count = 0;
+    while (eng.PopPendingIndication(ibuf, sizeof(ibuf), ilen)) {
+        ++ind_count;
+    }
+    CHECK_EQ(ind_count, 6u);
+
+    // WDS_BIND_SUBSCRIPTION failure must abort SetConnect (never silently connect on wrong SIM!)
+    mock.fail_wds_bind = true;
+    auto cfail = SendCmd(eng, 4, mbim::kUuidBasicConnect, mm::cid::kConnect, mbim::kCommandTypeSet, cinfo);
+    CHECK(mbim::DecodeCommandDone(cfail.data(), cfail.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK(!eng.GetSession(0u).active);
+    mock.fail_wds_bind = false;
+
+    // Activate SessionId=0 on SIM2 (slot 1) -> WDS_BIND_SUBSCRIPTION(2 = Secondary)
+    auto cresp2 = SendCmd(eng, 5, mbim::kUuidBasicConnect, mm::cid::kConnect, mbim::kCommandTypeSet, cinfo);
+    CHECK(mbim::DecodeCommandDone(cresp2.data(), cresp2.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK(eng.GetSession(0u).active);
+    CHECK_EQ(mock.last_wds_bound_sub[0], 2u);  // v4 scope bound to Secondary (2)
+    CHECK_EQ(mock.last_wds_bound_sub[1], 2u);  // v6 scope bound to Secondary (2)
+
+    // NAS_BIND_SUBSCRIPTION failure must fail SetSlotMappings cleanly without mutating m_active_slot
+    // AND return current mapping (slot 1) in the error payload!
+    mock.fail_nas_bind = true;
+    qmi::StoreU32(sm.data() + 12, 0u);
+    auto sfail = SendCmd(eng, 6, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sfail.data(), sfail.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK_EQ(dv.info_len, 16u);
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 12), 1u);
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    mock.fail_nas_bind = false;
+
+    // Failed or malformed UIM_GET_SLOTS_STATUS must fail SetSlotMappings cleanly & return current mapping!
+    mock.fail_slots_status = true;
+    auto sfail_q = SendCmd(eng, 7, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sfail_q.data(), sfail_q.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK_EQ(dv.info_len, 16u);
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 12), 1u);
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    mock.fail_slots_status = false;
+
+    mock.malformed_slots_status = true;
+    auto sfail_m = SendCmd(eng, 8, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sfail_m.data(), sfail_m.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK_EQ(dv.info_len, 16u);
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 12), 1u);
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    mock.malformed_slots_status = false;
+
+    // Switch back 1 -> 0 -> NAS_PRIMARY_SUBSCRIPTION_V01 = 0
+    auto sresp2 = SendCmd(eng, 9, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sresp2.data(), sresp2.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(eng.ActiveSlot(), 0u);
+    CHECK_EQ(eng.ActiveLogicalSlot(), uint8_t(0));
+    CHECK_EQ(mock.last_nas_bound_sub, uint8_t(0));
+
+    // Single-stack remap test: SIM2 initially inactive -> UIM_SWITCH_SLOT remaps physical 2 onto logical 1!
+    // (a) If NAS bind fails AFTER remap, engine rolls back physical remap to slot 0 and reports slot 0!
+    mock.slot1_active_dsds = false;
+    mock.active_phys_slot = 1;
+    mock.uim_switch_calls = 0;
+    mock.fail_nas_bind = true;
+    qmi::StoreU32(sm.data() + 12, 1u);
+    auto srb = SendCmd(eng, 10, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(srb.data(), srb.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK_EQ(mock.uim_switch_calls, 2u);       // 1 forward remap + 1 rollback remap
+    CHECK_EQ(mock.active_phys_slot, uint8_t(1));
+    CHECK_EQ(eng.ActiveSlot(), 0u);
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 12), 0u);
+
+    // (b) If rollback itself fails, engine reconciles m_active_slot & returned mapping to actual active slot (1)
+    //     AND wipes old SIM attach credentials!
+    // First populate LTE attach cache with SIM1 credentials so we can verify full wipe.
+    {
+        mock.prof1_apn = "sim1.secret.apn";
+        mock.prof1_user = "sim1user";
+        mock.prof1_pass = "sim1pass";
+        mock.prof1_auth = qmi::kWdsAuthChap;
+        mbim::Uuid lte_att_uuid{};
+        std::memcpy(lte_att_uuid.data(), mm::kUuidMsLteAttachContext, 16u);
+        auto qatt = SendCmd(eng, 100, lte_att_uuid, mm::cid::kMsLteAttachStatus, mbim::kCommandTypeQuery, {});
+        CHECK(mbim::DecodeCommandDone(qatt.data(), qatt.size(), dv));
+        CHECK_EQ(dv.status, 0u);
+        CHECK_EQ(ReadUtf16Field(dv.info_buf, dv.info_len, 8), std::string("sim1.secret.apn"));
+        CHECK_EQ(ReadUtf16Field(dv.info_buf, dv.info_len, 16), std::string("sim1user"));
+        CHECK_EQ(ReadUtf16Field(dv.info_buf, dv.info_len, 24), std::string("sim1pass"));
+    }
+
+    mock.uim_switch_calls = 0;
+    mock.fail_second_uim_switch = true;
+    auto srec = SendCmd(eng, 11, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(srec.data(), srec.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK_EQ(mock.active_phys_slot, uint8_t(2));
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    CHECK(!eng.IsSlotMappingUnknown());
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 12), 1u);
+    // Verify old SIM1 attach credentials were wiped even if WDS_GET_PROFILE_SETTINGS fails on the new SIM!
+    {
+        mock.fail_wds_get_profile = true;
+        mbim::Uuid lte_att_uuid{};
+        std::memcpy(lte_att_uuid.data(), mm::kUuidMsLteAttachContext, 16u);
+        auto qatt2 = SendCmd(eng, 101, lte_att_uuid, mm::cid::kMsLteAttachStatus, mbim::kCommandTypeQuery, {});
+        CHECK(mbim::DecodeCommandDone(qatt2.data(), qatt2.size(), dv));
+        CHECK_EQ(dv.status, 0u);
+        CHECK_EQ(ReadUtf16Field(dv.info_buf, dv.info_len, 8), std::string(""));
+        CHECK_EQ(ReadUtf16Field(dv.info_buf, dv.info_len, 16), std::string(""));
+        CHECK_EQ(ReadUtf16Field(dv.info_buf, dv.info_len, 24), std::string(""));
+        mock.fail_wds_get_profile = false;
+    }
+
+    // (c) If BOTH reconciliation UIM_GET_SLOTS_STATUS reads fail after remap+NAS failure:
+    //     mapping MUST be marked unknown, QuerySlotMappings MUST fail (no stale slot), and Connect MUST fail
+    //     until a verified Query/SetSlotMappings succeeds!
+    mock.fail_nas_bind = false;
+    mock.fail_second_uim_switch = false;
+    qmi::StoreU32(sm.data() + 12, 0u);
+    auto sreset0 = SendCmd(eng, 102, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sreset0.data(), sreset0.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+
+    mock.uim_switch_calls = 0;
+    mock.slots_status_calls = 0;
+    // Allow 1st GetSlotsStatus (pre-remap) + 2nd GetSlotsStatus (post-remap verify), then fail reconciliation reads!
+    mock.fail_slots_status_after_calls = 2u;
+    mock.fail_nas_bind = true;
+    mock.fail_second_uim_switch = true;
+    qmi::StoreU32(sm.data() + 12, 1u);
+    auto sunk = SendCmd(eng, 103, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sunk.data(), sunk.size(), dv));
+    CHECK(dv.status != 0u);
+    CHECK_EQ(dv.info_len, 0u);  // Must NOT report stale slot when mapping is unknown!
+    CHECK(eng.IsSlotMappingUnknown());
+
+    // QuerySlotMappings while still unverified must fail (never report stale slot)
+    auto qsm_unk = SendCmd(eng, 104, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeQuery, {});
+    CHECK(mbim::DecodeCommandDone(qsm_unk.data(), qsm_unk.size(), dv));
+    CHECK(dv.status != 0u);
+
+    // Connect while mapping is unknown must fail (never bind WDS to unverified SIM)
+    auto conn_unk = SendCmd(eng, 105, mbim::kUuidBasicConnect, mm::cid::kConnect, mbim::kCommandTypeSet, cinfo);
+    CHECK(mbim::DecodeCommandDone(conn_unk.data(), conn_unk.size(), dv));
+    CHECK(dv.status != 0u);
+
+    // Once UIM_GET_SLOTS_STATUS recovers, QuerySlotMappings re-verifies actual hardware slot (1) and clears unknown!
+    mock.fail_slots_status_after_calls = 0u;
+    mock.fail_nas_bind = false;
+    mock.fail_second_uim_switch = false;
+    auto qsm_rec = SendCmd(eng, 106, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeQuery, {});
+    CHECK(mbim::DecodeCommandDone(qsm_rec.data(), qsm_rec.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK(!eng.IsSlotMappingUnknown());
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 12), 1u);
+
+    // Reset back to slot 0, then verify clean single-stack remap SIM2 onto logical 1 -> NAS=0 & WDS=1!
+    qmi::StoreU32(sm.data() + 12, 0u);
+    auto sback = SendCmd(eng, 12, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sback.data(), sback.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(eng.ActiveSlot(), 0u);
+
+    mock.uim_switch_calls = 0;
+    qmi::StoreU32(sm.data() + 12, 1u);
+    auto sremap = SendCmd(eng, 13, ms_ext_uuid, mm::cid::kMsDeviceSlotMappings, mbim::kCommandTypeSet, sm);
+    CHECK(mbim::DecodeCommandDone(sremap.data(), sremap.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(mock.uim_switch_calls, 1u);
+    CHECK_EQ(eng.ActiveSlot(), 1u);
+    CHECK_EQ(eng.ActiveLogicalSlot(), uint8_t(0));       // Remapped onto logical 1 -> Primary (0)
+    CHECK_EQ(mock.last_nas_bound_sub, uint8_t(0));       // NAS Primary (0)
+    auto cresp3 = SendCmd(eng, 14, mbim::kUuidBasicConnect, mm::cid::kConnect, mbim::kCommandTypeSet, cinfo);
+    CHECK(mbim::DecodeCommandDone(cresp3.data(), cresp3.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(mock.last_wds_bound_sub[0], 1u);            // WDS Primary (1), matching logical 1!
+}
+
+EPI_TEST(VisibleProvidersScanAndManualRegister) {
+    MockQmi mock;
+    mock.op_mode = 0;  // ONLINE
+    mm::MbimQmiEngine eng(mock, mm::kMbimExVersion20);
+    auto open = mbim::EncodeOpenMsg(1, 4096);
+    uint8_t obuf[64];
+    size_t olen = 0;
+    CHECK(eng.HandleMessage(open.data(), open.size(), obuf, sizeof(obuf), olen));
+
+    // Query MBIM_CID_VISIBLE_PROVIDERS (8) with Action=0 (FullScan)
+    std::vector<uint8_t> scan_req(4, 0);
+    auto resp = SendCmd(eng, 2, mbim::kUuidBasicConnect, mm::cid::kVisibleProviders, mbim::kCommandTypeQuery, scan_req);
+    mbim::CommandDoneView dv{};
+    CHECK(mbim::DecodeCommandDone(resp.data(), resp.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(qmi::LoadU32(dv.info_buf + 0), 2u);  // 2 visible providers
+    const uint32_t off0 = qmi::LoadU32(dv.info_buf + 4);
+    const uint32_t sz0  = qmi::LoadU32(dv.info_buf + 8);
+    CHECK(mbim::ValidateOffsetSize(dv.info_len, off0, sz0));
+    CHECK_EQ(ReadUtf16Field(dv.info_buf + off0, sz0, 0), std::string("44020"));
+    CHECK_EQ(ReadUtf16Field(dv.info_buf + off0, sz0, 12), std::string("SoftBank"));
+    CHECK((qmi::LoadU32(dv.info_buf + off0 + 8) & 0x19u) == 0x19u);  // Home(1)|Visible(8)|Registered(10)
+
+    const uint32_t off1 = qmi::LoadU32(dv.info_buf + 12);
+    const uint32_t sz1  = qmi::LoadU32(dv.info_buf + 16);
+    CHECK(mbim::ValidateOffsetSize(dv.info_len, off1, sz1));
+    CHECK_EQ(ReadUtf16Field(dv.info_buf + off1, sz1, 0), std::string("44051"));
+    CHECK_EQ(ReadUtf16Field(dv.info_buf + off1, sz1, 12), std::string("KDDI"));
+
+    // Set MBIM_CID_REGISTER_STATE (9) Manual selection -> PLMN 44051 LTE
+    uint8_t rbuf[64] = {};
+    mm::InfoBufWriter rw(rbuf, sizeof(rbuf), 16u);
+    rw.AppendAsciiUtf16Le(0u, "44051");
+    rw.PutU32(8u, 1u);                    // Manual
+    rw.PutU32(12u, mm::data_class::kLte); // LTE
+    CHECK(rw.Ok());
+    std::vector<uint8_t> rinfo(rbuf, rbuf + rw.Size());
+    auto mresp = SendCmd(eng, 3, mbim::kUuidBasicConnect, mm::cid::kRegisterState, mbim::kCommandTypeSet, rinfo);
+    CHECK(mbim::DecodeCommandDone(mresp.data(), mresp.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(mock.last_reg_action, uint8_t(2));
+    CHECK_EQ(mock.last_reg_mcc, uint16_t(440));
+    CHECK_EQ(mock.last_reg_mnc, uint16_t(51));
+    CHECK_EQ(mock.last_reg_rat, uint8_t(8));
+
+    // Set MBIM_CID_REGISTER_STATE (9) Automatic selection
+    std::vector<uint8_t> auto_req(16, 0);
+    auto aresp = SendCmd(eng, 4, mbim::kUuidBasicConnect, mm::cid::kRegisterState, mbim::kCommandTypeSet, auto_req);
+    CHECK(mbim::DecodeCommandDone(aresp.data(), aresp.size(), dv));
+    CHECK_EQ(dv.status, 0u);
+    CHECK_EQ(mock.last_reg_action, uint8_t(1));
 }
 
 int main() { return epi::test::Registry::Get().RunAll("mbim_qmi_map_test"); }

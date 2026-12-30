@@ -34,7 +34,7 @@ constexpr int kIpcrRcBusy            = 8;
 constexpr int kIpcrRcInvalidEndpoint = 11;
 
 constexpr uint32_t kIpcrFindCap        = 16u;
-constexpr size_t   kIpcrMaxPayload     = 2048u;
+constexpr size_t   kIpcrMaxPayload     = 4096u;
 constexpr size_t   kIpcrRxRingDepth    = 8u;
 constexpr uint32_t kIpcrCtrlTimeoutMs  = 3000u;
 
@@ -192,8 +192,17 @@ public:
                     const uint8_t* req, size_t req_len,
                     uint8_t* resp, size_t resp_cap, size_t& resp_len, uint32_t timeout_ms) noexcept override {
         // Dedicated IPC Router ports for WDS IPv4/IPv6 (slots 1..4) so dual-stack sessions coexist
-        // cleanly and never collide with the control port (slot 0).
-        const size_t portIdx = (scope_id < (kMaxPorts - 1u)) ? (1u + static_cast<size_t>(scope_id)) : 0u;
+        // cleanly and NEVER alias onto the control port (slot 0).
+        if (scope_id >= (kMaxPorts - 1u)) {
+            resp_len = 0u;
+            m_fail_stage = 0x10u;
+            m_fail_svc = service_id;
+            m_fail_msg = msg_id;
+            m_fail_port = scope_id;
+            ++m_fail_count;
+            return false;
+        }
+        const size_t portIdx = 1u + static_cast<size_t>(scope_id);
         return CallOnPort(portIdx, service_id, msg_id, req, req_len, resp, resp_cap, resp_len, timeout_ms);
     }
 
@@ -347,7 +356,7 @@ private:
         }
 
         const uint32_t effective_timeout =
-            (timeout_ms == 0u || timeout_ms > 5000u) ? kIpcrCtrlTimeoutMs : timeout_ms;
+            (timeout_ms == 0u) ? kIpcrCtrlTimeoutMs : ((timeout_ms > 60000u) ? 60000u : timeout_ms);
 
         WdfWaitLockAcquire(m_lock, nullptr);
         const uint16_t expected_txn = mbim_map::LoadU16(req + 1u);

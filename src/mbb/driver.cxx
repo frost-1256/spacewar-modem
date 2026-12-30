@@ -62,8 +62,10 @@ struct DEVICE_CONTEXT {
     WDFDEVICE Device;
     WDFSPINLOCK QueueLock;
     WDFWORKITEM WorkItem;
+    WDFTIMER PollTimer;
     BOOLEAN Stopping;
     BOOLEAN DrainActive;
+    BOOLEAN PollPending;
 
     // NonPagedPool-allocated engine + fragment queues (keeps DEVICE_CONTEXT tiny).
     MBB_RUNTIME* Rt;
@@ -335,6 +337,39 @@ static void EnqueueOutgoingFragment(_Inout_ DEVICE_CONTEXT* ctx,
     }
 }
 
+static void DrainPendingIndications(_In_ DEVICE_CONTEXT* ctx) noexcept {
+    if (!ctx || !ctx->Rt) return;
+    for (unsigned indIdx = 0u; indIdx < 8u && ctx->Rt->Engine.HasPendingIndication(); ++indIdx) {
+        size_t indLen = 0u;
+        if (ctx->Rt->Engine.PopPendingIndication(ctx->Rt->ResponseScratch,
+                                                 sizeof(ctx->Rt->ResponseScratch),
+                                                 indLen) &&
+            indLen > 0u) {
+            (void)mbim_map::SplitMbimMessage(
+                ctx->Rt->ResponseScratch, indLen, mbim_map::kMaxControlTransfer,
+                [ctx](const uint8_t* part, size_t partLen) noexcept -> bool {
+                    EnqueueOutgoingFragment(ctx, part, partLen);
+                    return true;
+                });
+        }
+    }
+}
+
+static VOID EvtPollTimer(_In_ WDFTIMER timer) {
+    WDFDEVICE device = static_cast<WDFDEVICE>(WdfTimerGetParentObject(timer));
+    DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
+    if (!ctx || !ctx->Rt) return;
+
+    WdfSpinLockAcquire(ctx->QueueLock);
+    if (!ctx->Stopping && ctx->Rt->Engine.IsOpened()) {
+        ctx->PollPending = TRUE;
+        if (!ctx->DrainActive) {
+            WdfWorkItemEnqueue(ctx->WorkItem);
+        }
+    }
+    WdfSpinLockRelease(ctx->QueueLock);
+}
+
 static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
     WDFDEVICE device = static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(workItem));
     DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
@@ -353,22 +388,48 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
     for (;;) {
         uint32_t fragLen = 0u;
         uint8_t* fragBuf = nullptr;
+        BOOLEAN doPoll = FALSE;
 
         WdfSpinLockAcquire(ctx->QueueLock);
-        if (ctx->Stopping || ctx->InCount == 0u) {
+        if (ctx->Stopping) {
             ctx->DrainActive = FALSE;
+            ctx->PollPending = FALSE;
             WdfSpinLockRelease(ctx->QueueLock);
             return;
         }
-        FRAG_SLOT& inSlot = ctx->Rt->InQueue[ctx->InHead];
-        fragLen = inSlot.Length;
-        fragBuf = static_cast<uint8_t*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, fragLen, kMbbPoolTag));
-        if (fragBuf) {
-            memcpy(fragBuf, inSlot.Data, fragLen);
+        if (ctx->InCount == 0u) {
+            if (ctx->PollPending) {
+                ctx->PollPending = FALSE;
+                doPoll = TRUE;
+                WdfSpinLockRelease(ctx->QueueLock);
+            } else {
+                ctx->DrainActive = FALSE;
+                WdfSpinLockRelease(ctx->QueueLock);
+                return;
+            }
+        } else {
+            FRAG_SLOT& inSlot = ctx->Rt->InQueue[ctx->InHead];
+            fragLen = inSlot.Length;
+            fragBuf = static_cast<uint8_t*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, fragLen, kMbbPoolTag));
+            if (fragBuf) {
+                memcpy(fragBuf, inSlot.Data, fragLen);
+            }
+            ctx->InHead = static_cast<uint32_t>((ctx->InHead + 1u) % kInFragQueueDepth);
+            --ctx->InCount;
+            WdfSpinLockRelease(ctx->QueueLock);
         }
-        ctx->InHead = static_cast<uint32_t>((ctx->InHead + 1u) % kInFragQueueDepth);
-        --ctx->InCount;
-        WdfSpinLockRelease(ctx->QueueLock);
+
+        if (doPoll) {
+            if (ctx->Rt->Engine.PollUnsolicitedUpdates()) {
+                DrainPendingIndications(ctx);
+                const mbim_map::EngineDiag& d = ctx->Rt->Engine.Diagnostics();
+                WriteDiagDword(L"RegState", d.reg_state);
+                WriteDiagDword(L"SigRssi", d.sig_rssi);
+                WriteDiagDword(L"HomePlmnOk", d.home_plmn_ok);
+                WriteDiagDword(L"IndQueued", d.ind_queued);
+            }
+            continue;
+        }
 
         if (!fragBuf) {
             continue;
@@ -411,20 +472,7 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
 
                 // Emit any unsolicited MBIM_INDICATE_STATUS frames queued by the transition
                 // (e.g., RADIO_STATE / SUBSCRIBER_READY_STATUS / REGISTER_STATE after Radio On).
-                for (unsigned indIdx = 0u; indIdx < 8u && ctx->Rt->Engine.HasPendingIndication(); ++indIdx) {
-                    size_t indLen = 0u;
-                    if (ctx->Rt->Engine.PopPendingIndication(ctx->Rt->ResponseScratch,
-                                                             sizeof(ctx->Rt->ResponseScratch),
-                                                             indLen) &&
-                        indLen > 0u) {
-                        (void)mbim_map::SplitMbimMessage(
-                            ctx->Rt->ResponseScratch, indLen, mbim_map::kMaxControlTransfer,
-                            [ctx](const uint8_t* part, size_t partLen) noexcept -> bool {
-                                EnqueueOutgoingFragment(ctx, part, partLen);
-                                return true;
-                            });
-                    }
-                }
+                DrainPendingIndications(ctx);
 
                 const mbim_map::EngineDiag& d = ctx->Rt->Engine.Diagnostics();
                 WriteDiagDword(L"ReadyState", d.ready_state);
@@ -683,7 +731,12 @@ static NTSTATUS EvtDevicePrepareHardware(_In_ WDFDEVICE device,
     WdfSpinLockAcquire(ctx->QueueLock);
     ctx->Stopping = FALSE;
     ctx->DrainActive = FALSE;
+    ctx->PollPending = FALSE;
     WdfSpinLockRelease(ctx->QueueLock);
+
+    if (ctx->PollTimer) {
+        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(3000));
+    }
 
     MBB_DEVICE_MBIM_PARAMETERS mbimParams{};
     MBB_DEVICE_MBIM_PARAMETERS_INIT(&mbimParams, MbbMbimVersion1Dot0,
@@ -713,9 +766,14 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE device,
     DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
     WdfSpinLockAcquire(ctx->QueueLock);
     ctx->Stopping = TRUE;
+    ctx->PollPending = FALSE;
     ctx->InHead = ctx->InTail = ctx->InCount = 0u;
     ctx->OutHead = ctx->OutTail = ctx->OutCount = 0u;
     WdfSpinLockRelease(ctx->QueueLock);
+
+    if (ctx->PollTimer) {
+        (void)WdfTimerStop(ctx->PollTimer, TRUE);
+    }
 
     if (ctx->IpaNotifyHandle) {
         (void)IoUnregisterPlugPlayNotificationEx(ctx->IpaNotifyHandle);
@@ -788,6 +846,14 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER driver, _Inout_ PWDFDEVICE_INI
     WDF_OBJECT_ATTRIBUTES_INIT(&wiAttr);
     wiAttr.ParentObject = device;
     st = WdfWorkItemCreate(&wiCfg, &wiAttr, &ctx->WorkItem);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_TIMER_CONFIG tmrCfg{};
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&tmrCfg, EvtPollTimer, 3000u);
+    WDF_OBJECT_ATTRIBUTES tmrAttr{};
+    WDF_OBJECT_ATTRIBUTES_INIT(&tmrAttr);
+    tmrAttr.ParentObject = device;
+    st = WdfTimerCreate(&tmrCfg, &tmrAttr, &ctx->PollTimer);
     if (!NT_SUCCESS(st)) return st;
 
     MBB_DEVICE_CONFIG mbbCfg{};

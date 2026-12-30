@@ -120,6 +120,8 @@ struct Options {
     bool once = false;
     bool dry_run = false;
     bool verbose = false;
+    std::string stop_event_name;
+    std::string ready_event_name;
 };
 
 void PrintUsage() {
@@ -162,6 +164,10 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             opt.once = true;
         } else if (std::strcmp(a, "--dry-run") == 0) {
             opt.dry_run = true;
+        } else if (std::strcmp(a, "--stop-event") == 0 && i + 1 < argc) {
+            opt.stop_event_name = argv[++i];
+        } else if (std::strcmp(a, "--ready-event") == 0 && i + 1 < argc) {
+            opt.ready_event_name = argv[++i];
         } else if (std::strcmp(a, "--verbose") == 0) {
             opt.verbose = true;
         } else {
@@ -266,6 +272,13 @@ void ServerThreadProc(const Options& opt) {
     std::printf("[epiipaqmi] [SRV] Registered AP QMI_IPA (0x%04X, ver=%u, inst=%u) on \\\\.\\IPC.\n",
                 qipa::kServiceId, qipa::kServiceVersion, opt.ap_instance);
     g_server_ready.store(true);
+    if (!opt.ready_event_name.empty()) {
+        HANDLE hr = OpenEventA(EVENT_MODIFY_STATE, FALSE, opt.ready_event_name.c_str());
+        if (hr) {
+            SetEvent(hr);
+            CloseHandle(hr);
+        }
+    }
 
     port.SetWakeEvent(g_stop_event);
     std::vector<uint8_t> req;
@@ -517,7 +530,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!opt.stop_event_name.empty()) {
+        g_stop_event = CreateEventA(nullptr, TRUE, FALSE, opt.stop_event_name.c_str());
+    } else {
+        g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
     if (!g_stop_event) {
         std::fprintf(stderr, "[epiipaqmi] ERROR: CreateEventW failed (%lu).\n",
                      static_cast<unsigned long>(GetLastError()));

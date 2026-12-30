@@ -217,6 +217,8 @@ struct Options {
     bool require_kernel_mem = false;
     bool dma_selftest = false;
     bool verbose = false;
+    std::string stop_event_name;
+    std::string ready_event_name;
 };
 
 std::filesystem::path DefaultEfsDir() {
@@ -292,6 +294,10 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             opt.dry_run = true;
         } else if (std::strcmp(a, "--dma-selftest") == 0) {
             opt.dma_selftest = true;
+        } else if (std::strcmp(a, "--stop-event") == 0 && i + 1 < argc) {
+            opt.stop_event_name = argv[++i];
+        } else if (std::strcmp(a, "--ready-event") == 0 && i + 1 < argc) {
+            opt.ready_event_name = argv[++i];
         } else if (std::strcmp(a, "--verbose") == 0) {
             opt.verbose = true;
         } else {
@@ -454,8 +460,20 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!opt.stop_event_name.empty()) {
+        g_stop_event = CreateEventA(nullptr, TRUE, FALSE, opt.stop_event_name.c_str());
+    } else {
+        g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+
+    if (!opt.ready_event_name.empty()) {
+        HANDLE hr = OpenEventA(EVENT_MODIFY_STATE, FALSE, opt.ready_event_name.c_str());
+        if (hr) {
+            SetEvent(hr);
+            CloseHandle(hr);
+        }
+    }
 
     std::printf("[epirmtfs] Listening on \\\\.\\IPC as QMI RMTFS (0x%04X, inst=%u). Press Ctrl+C to stop.\n",
                 qmi::svc::kRmtfs, opt.instance);

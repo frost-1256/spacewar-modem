@@ -42,6 +42,7 @@ struct CliOptions {
     uint32_t tx_pipe = qmi::kDefaultProducerPipe;
     uint32_t hold_sec = 0;
     bool stop_after = false;
+    uint32_t sub_id = 0;  // 0=Primary/SIM1, 1=Secondary/SIM2
 };
 
 void PrintUsage() {
@@ -165,22 +166,24 @@ void RunCheck(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& o
     }
 }
 
-void RunInfo(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+bool RunInfo(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
     std::printf("=== DMS Device Info ===\n");
     ipcr::RouterService svc{};
     if (!FindFirstService(port, qmi::svc::kDms, 1, svc)) {
         std::printf("  DMS (0x0002) not found.\n");
-        return;
+        return false;
     }
     std::printf("  DMS @ node=%u port=%u (inst=0x%08X)\n", svc.addr.node, svc.addr.port, svc.instance);
 
     qmi::MessageView mv;
     std::vector<uint8_t> raw;
     qmi::ResultCode rc{};
+    bool any_ok = false;
 
     if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kDmsGetIds), mv, raw, opt)) {
         qmi::DmsIds ids{};
         if (qmi::ParseDmsIdsResp(mv, rc, ids) && rc.Ok()) {
+            any_ok = true;
             if (!ids.imei.empty()) std::printf("  IMEI   : %s\n", ids.imei.c_str());
             if (!ids.imeisv.empty()) std::printf("  IMEISV : %s\n", ids.imeisv.c_str());
             if (!ids.meid.empty()) std::printf("  MEID   : %s\n", ids.meid.c_str());
@@ -203,6 +206,7 @@ void RunInfo(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& op
     if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kDmsGetOperatingMode), mv, raw, opt)) {
         uint8_t mode = 0xFF;
         if (qmi::ParseDmsOperatingModeResp(mv, rc, mode) && rc.Ok()) {
+            any_ok = true;
             std::printf("  Mode   : %s (%u)", qmi::DmsOperatingModeName(mode), mode);
             uint16_t reason = 0;
             if (const auto* t = mv.FindTlv(0x10); t && t->AsU16(reason)) {
@@ -222,6 +226,7 @@ void RunInfo(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& op
             std::printf("  MSISDN : %s\n", msisdn.c_str());
         }
     }
+    return any_ok;
 }
 
 void RunSim(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
@@ -302,6 +307,19 @@ void RunNet(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt
     std::vector<uint8_t> raw;
     qmi::ResultCode rc{};
 
+    if (opt.sub_id > 0) {
+        auto bq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kNasBindSubscription)
+                      .AddU8(0x01, static_cast<uint8_t>(opt.sub_id))
+                      .Finish();
+        qmi::MessageView bmv;
+        std::vector<uint8_t> braw;
+        if (DoQmi(cli, svc.addr, bq, bmv, braw, opt)) {
+            qmi::ResultCode brc{};
+            (void)qmi::ParseResultCode(bmv, brc);
+            std::printf("  NAS_BIND_SUBSCRIPTION(%u): result=%u error=%s (0x%04X)\n",
+                        opt.sub_id, brc.result, qmi::ErrorName(brc.error), brc.error);
+        }
+    }
     if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kNasGetServingSystem), mv, raw, opt)) {
         qmi::NasServingSystem ss{};
         if (qmi::ParseNasServingSystemResp(mv, rc, ss) && rc.Ok()) {
@@ -564,12 +582,12 @@ void RunDiagRf(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& 
     probeMsg(0x000B, 1, "UIM", 0x0047, "GET_SLOTS_STATUS");
 }
 
-void RunSetOperatingMode(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt, uint8_t target_mode) {
+bool RunSetOperatingMode(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt, uint8_t target_mode) {
     std::printf("=== DMS Set Operating Mode -> %s (%u) ===\n", qmi::DmsOperatingModeName(target_mode), target_mode);
     ipcr::RouterService svc{};
     if (!FindFirstService(port, qmi::svc::kDms, 1, svc)) {
         std::printf("  DMS (0x0002) not found.\n");
-        return;
+        return false;
     }
     const auto req = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), 0x002E).AddU8(0x01, target_mode).Finish();
     qmi::MessageView mv;
@@ -579,8 +597,10 @@ void RunSetOperatingMode(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const Cl
         if (qmi::ParseResultCode(mv, rc)) {
             std::printf("  SET_OPERATING_MODE result=%u error=%s (0x%04X)\n", rc.result, qmi::ErrorName(rc.error),
                         rc.error);
+            return rc.Ok();
         }
     }
+    return false;
 }
 
 bool ParseAuthPref(const std::string& s, uint8_t& out) {
@@ -924,6 +944,42 @@ bool ParseU32Arg(const char* s, uint32_t& out) {
     return true;
 }
 
+bool RunDds(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt, bool do_switch) {
+    std::printf("=== DSD Current / Switch DDS ===\n");
+    ipcr::RouterService svc{};
+    if (!FindFirstService(port, qmi::svc::kDsd, 1, svc)) {
+        std::printf("  DSD (0x002A) not found.\n");
+        return false;
+    }
+    std::printf("  DSD @ node=%u port=%u\n", svc.addr.node, svc.addr.port);
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (do_switch) {
+        const uint32_t dsd_sub = (opt.sub_id == 0u) ? 1u : 2u;  // 1=PRIMARY, 2=SECONDARY
+        auto req = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kDsdSwitchDds)
+                       .AddU32(0x01, dsd_sub)
+                       .AddU32(0x10, 0u)  // DSD_DDS_SWITCH_PERMANENT_V01 = 0
+                       .Finish();
+        if (!DoQmi(cli, svc.addr, req, mv, raw, opt)) return false;
+        (void)qmi::ParseResultCode(mv, rc);
+        std::printf("  DSD_SWITCH_DDS(sub=%u -> dsd=%u): result=%u error=%s (0x%04X)\n",
+                    opt.sub_id, dsd_sub, rc.result, qmi::ErrorName(rc.error), rc.error);
+        if (!rc.Ok()) return false;
+    }
+    if (!DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kDsdGetCurrentDds), mv, raw, opt)) {
+        return false;
+    }
+    (void)qmi::ParseResultCode(mv, rc);
+    uint32_t cur_dds = 0;
+    uint32_t sw_type = 0;
+    if (const auto* t = mv.FindTlv(0x10)) (void)t->AsU32(cur_dds);
+    if (const auto* t = mv.FindTlv(0x11)) (void)t->AsU32(sw_type);
+    std::printf("  DSD_GET_CURRENT_DDS: result=%u error=%s dds=%u (1=Pri,2=Sec) switch_type=%u\n",
+                rc.result, qmi::ErrorName(rc.error), cur_dds, sw_type);
+    return rc.Ok();
+}
+
 bool ParseArgs(int argc, char** argv, CliOptions& opt) {
     if (argc < 2) return false;
     for (int i = 1; i < argc; ++i) {
@@ -976,6 +1032,9 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
         } else if (std::strcmp(a, "--hold") == 0 && i + 1 < argc) {
             if (!ParseU32Arg(argv[++i], val) || val > 3600) return false;
             opt.hold_sec = val;
+        } else if (std::strcmp(a, "--sub") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
+            opt.sub_id = val;
         } else if (a[0] != '-' && opt.command.empty()) {
             opt.command = a;
         } else {
@@ -989,7 +1048,7 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
            opt.command == "pdc" || opt.command == "ims" || opt.command == "all" || opt.command == "scan-all" ||
            opt.command == "ssctl-restart" || opt.command == "online" || opt.command == "lpm" ||
            opt.command == "diag-rf" || opt.command == "wds-profiles" || opt.command == "set-attach-apn" ||
-           opt.command == "wds-test-data";
+           opt.command == "wds-test-data" || opt.command == "dds-get" || opt.command == "dds-set";
 }
 
 }  // namespace
@@ -1009,10 +1068,11 @@ int main(int argc, char** argv) {
     }
 
     ipcr::QmiClient cli(port);
+    int rc = 0;
     if (opt.command == "check") {
         RunCheck(port, cli, opt);
     } else if (opt.command == "info") {
-        RunInfo(port, cli, opt);
+        if (!RunInfo(port, cli, opt)) rc = 1;
     } else if (opt.command == "sim") {
         RunSim(port, cli, opt);
     } else if (opt.command == "net") {
@@ -1026,9 +1086,9 @@ int main(int argc, char** argv) {
     } else if (opt.command == "ssctl-restart") {
         RunSsctlRestart(port, cli, opt);
     } else if (opt.command == "online") {
-        RunSetOperatingMode(port, cli, opt, 0);
+        if (!RunSetOperatingMode(port, cli, opt, 0)) rc = 1;
     } else if (opt.command == "lpm") {
-        RunSetOperatingMode(port, cli, opt, 1);
+        if (!RunSetOperatingMode(port, cli, opt, 1)) rc = 1;
     } else if (opt.command == "diag-rf") {
         RunDiagRf(port, cli, opt);
     } else if (opt.command == "wds-profiles") {
@@ -1037,10 +1097,14 @@ int main(int argc, char** argv) {
         RunSetAttachApn(port, cli, opt);
     } else if (opt.command == "wds-test-data") {
         RunWdsTestData(port, cli, opt);
+    } else if (opt.command == "dds-get") {
+        if (!RunDds(port, cli, opt, false)) rc = 1;
+    } else if (opt.command == "dds-set") {
+        if (!RunDds(port, cli, opt, true)) rc = 1;
     } else if (opt.command == "all") {
         RunCheck(port, cli, opt);
         std::printf("\n");
-        RunInfo(port, cli, opt);
+        (void)RunInfo(port, cli, opt);
         std::printf("\n");
         RunSim(port, cli, opt);
         std::printf("\n");
@@ -1052,5 +1116,5 @@ int main(int argc, char** argv) {
     }
 
     port.Close();
-    return 0;
+    return rc;
 }
