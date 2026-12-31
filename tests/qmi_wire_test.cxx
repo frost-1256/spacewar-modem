@@ -269,11 +269,28 @@ EPI_TEST(Stage1DpmWdaWdsGolden) {
     CHECK(mv.FindTlv(0x11) && mv.FindTlv(0x11)->AsU32(v) && v == qmi::kWdaLinkProtoRawIp);
     CHECK(mv.FindTlv(0x13) && mv.FindTlv(0x13)->AsU32(v) && v == qmi::kWdaAggQmapV5);
 
-    // WDS bind + runtime settings parse
+    // WDS bind + bind_sub (1-based) + start (default vs OPT 0x31/0x35) + runtime settings parse
     auto bind = qmi::BuildWdsBindMuxDataPortReq(42, qmi::kEpTypeEmbedded, 1, 0x81);
     CHECK(qmi::ParseMessage(qmi::ByteSpan(bind), mv));
     uint8_t mux = 0;
     CHECK(mv.FindTlv(0x11) && mv.FindTlv(0x11)->AsU8(mux) && mux == 0x81);
+
+    auto bsub = qmi::BuildWdsBindSubscriptionReq(44, 1);
+    CHECK(qmi::ParseMessage(qmi::ByteSpan(bsub), mv));
+    CHECK(mv.FindTlv(0x01) && mv.FindTlv(0x01)->AsU32(v) && v == 2u);
+
+    auto start_def = qmi::BuildWdsStartNetworkReq(45, "ims", 6);
+    CHECK(qmi::ParseMessage(qmi::ByteSpan(start_def), mv));
+    CHECK(mv.FindTlv(0x14) && mv.FindTlv(0x14)->AsString() == "ims");
+    uint8_t u8v = 0;
+    CHECK(mv.FindTlv(0x19) && mv.FindTlv(0x19)->AsU8(u8v) && u8v == 6);
+    CHECK(mv.FindTlv(0x31) == nullptr);
+    CHECK(mv.FindTlv(0x35) == nullptr);
+
+    auto start_ims = qmi::BuildWdsStartNetworkReq(46, "ims", 6, 0, {}, {}, 3, 1);
+    CHECK(qmi::ParseMessage(qmi::ByteSpan(start_ims), mv));
+    CHECK(mv.FindTlv(0x31) && mv.FindTlv(0x31)->AsU8(u8v) && u8v == 3);
+    CHECK(mv.FindTlv(0x35) && mv.FindTlv(0x35)->AsU8(u8v) && u8v == 1);
 
     std::array<uint8_t, 17> v6_addr{};
     v6_addr[0] = 0x20;

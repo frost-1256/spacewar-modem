@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Stage 3B ARM64 user-mode IMS Data Connection Manager (QMI_IMSDCM 0x0302, v1) CSI server
-// plus live IMSA (0x0021) & VOICE (0x0009, v2) indication monitor daemon over \\.\IPC.
+// Stage 3B/3D ARM64 user-mode IMS Data Connection Manager (QMI_IMSDCM 0x0302, v1) CSI server,
+// live IMSA (0x0021) & VOICE (0x0009, v2) indication monitor, automatic \\.\EpiAudioVoice
+// lifecycle manager, and multi-client \\.\pipe\SpacewarPhone JSON IPC server.
 //
-// Zero kernel driver changes; inbox DLLs only (kernel32.lib).
+// Zero kernel driver changes; inbox DLLs only (kernel32.lib, advapi32.lib).
 // Dedicated WDS PDN sessions use mux_id 0x82..0x88 by default so they never collide with
 // EpiMbb's Internet PDN on mux_id 0x81.
 
@@ -13,6 +14,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sddl.h>
+#include <winioctl.h>
 
 #include <share.h>
 
@@ -29,6 +32,8 @@
 #include <thread>
 #include <vector>
 
+#include "../common/epi_audio_voice_ioctl.h"
+#include "../common/phone_ipc.hxx"
 #include "../common/qmi_ims.hxx"
 #include "../common/qmi_services.hxx"
 #include "../common/qmi_wire.hxx"
@@ -40,6 +45,7 @@ using namespace epi::modem;
 namespace qims = epi::modem::qmi::ims;
 namespace qdcm = epi::modem::qmi::ims::imsdcm;
 namespace qvoice = epi::modem::qmi::ims::voice;
+namespace pipc = epi::modem::phone_ipc;
 
 HANDLE g_stop_event = nullptr;
 std::mutex g_log_mtx;
@@ -219,6 +225,7 @@ struct PdnSession {
     bool has_instance_id = false;
     std::string apn_name;
     uint32_t apn_type = 0;
+    uint32_t profile_num = 0;
     uint32_t req_family = qdcm::kFamilyIpv6;
     ipcr::RouterAddress client_addr{};
 
@@ -357,19 +364,8 @@ bool BringUpWdsFamily(ipcr::QmiClient& cli, const ipcr::RouterAddress& wds_addr,
     qmi::MessageView mv;
     qmi::ResultCode rc{};
 
-    // 1. WDS_BIND_SUBSCRIPTION (0x00AF, 1-based on SM7325: 1=PRI, 2=SEC).
-    // IMSDCM TLV 0x12 instance_id is ALSO 1-based on SM7325 (1=SIM1/PRI, 2=SIM2/SEC).
-    const uint32_t wds_sub_zero =
-        (sess->has_instance_id && sess->instance_id >= 1u) ? (sess->instance_id - 1u) : opt.sub_id;
-    auto sub_req = qmi::BuildWdsBindSubscriptionReq(cli.NextTxnId(), wds_sub_zero);
-    if (cli.Transact(wds_addr, qmi::ByteSpan(sub_req), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
-        qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
-        LogLine("[WDS] pdp_id=%u BIND_SUB(inst=%u -> wds_sub=%u): rc=%u err=%s(0x%04X)",
-                sess->pdp_id, sess->instance_id, wds_sub_zero + 1u,
-                rc.result, qmi::ErrorName(rc.error), rc.error);
-    }
-
-    // 2. WDS_BIND_MUX_DATA_PORT (0x00A2)
+    // Stock libdsi_netctrl.so order:
+    // 1. WDS_BIND_MUX_DATA_PORT (0x00A2) FIRST (calling BIND_MUX after BIND_SUB resets binding to SIM 1!)
     auto mux_req = qmi::BuildWdsBindMuxDataPortReq(cli.NextTxnId(), opt.ep_type, opt.iface_id, sess->mux_id, 1);
     if (cli.Transact(wds_addr, qmi::ByteSpan(mux_req), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
         !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
@@ -379,7 +375,23 @@ bool BringUpWdsFamily(ipcr::QmiClient& cli, const ipcr::RouterAddress& wds_addr,
         return false;
     }
 
-    // 3. WDS_SET_CLIENT_IP_FAMILY_PREF (0x004D)
+    // 2. WDS_BIND_SUBSCRIPTION (0x00AF, 1-based on SM7325: 1=PRI, 2=SEC) SECOND.
+    // IMSDCM TLV 0x13 instance_id is ALSO 1-based on SM7325 (1=SIM1/PRI, 2=SIM2/SEC).
+    const uint32_t wds_sub_zero =
+        (sess->has_instance_id && sess->instance_id >= 1u) ? (sess->instance_id - 1u) : opt.sub_id;
+    auto sub_req = qmi::BuildWdsBindSubscriptionReq(cli.NextTxnId(), wds_sub_zero);
+    if (cli.Transact(wds_addr, qmi::ByteSpan(sub_req), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
+        !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+        out_err = rc.error ? rc.error : qmi::err::kInternal;
+        LogLine("[WDS] pdp_id=%u BIND_SUB(inst=%u -> wds_sub=%u) failed: err=%s(0x%04X)",
+                sess->pdp_id, sess->instance_id, wds_sub_zero + 1u, qmi::ErrorName(out_err), out_err);
+        return false;
+    }
+    LogLine("[WDS] pdp_id=%u BIND_SUB(inst=%u -> wds_sub=%u): rc=%u err=%s(0x%04X)",
+            sess->pdp_id, sess->instance_id, wds_sub_zero + 1u,
+            rc.result, qmi::ErrorName(rc.error), rc.error);
+
+    // 3. WDS_SET_CLIENT_IP_FAMILY_PREF (0x004D) THIRD.
     auto fam_req = qmi::BuildWdsSetIpFamilyReq(cli.NextTxnId(), ip_family);
     if (cli.Transact(wds_addr, qmi::ByteSpan(fam_req), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
         !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
@@ -389,13 +401,18 @@ bool BringUpWdsFamily(ipcr::QmiClient& cli, const ipcr::RouterAddress& wds_addr,
         return false;
     }
 
-    // 4. WDS_START_NETWORK_INTERFACE (0x0020)
-    auto start_req = qmi::BuildWdsStartNetworkReq(cli.NextTxnId(), sess->apn_name, ip_family);
+    // 4. WDS_START_NETWORK_INTERFACE (0x0020) FOURTH, incl. 3GPP profile index (low 16 bits -> OPT 0x31)
+    //    and EMBEDDED call_type=1 (OPT 0x35), matching SM7325 lib-imscommon/libqdi.
+    const uint32_t prof16 = sess->profile_num & 0xFFFFu;
+    const uint8_t prof_idx = (prof16 >= 1u && prof16 <= 254u) ? static_cast<uint8_t>(prof16) : 0u;
+    constexpr uint8_t kWdsCallTypeEmbedded = 1u;
+    auto start_req = qmi::BuildWdsStartNetworkReq(
+        cli.NextTxnId(), sess->apn_name, ip_family, 0, {}, {}, prof_idx, kWdsCallTypeEmbedded);
     if (cli.Transact(wds_addr, qmi::ByteSpan(start_req), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
         !qmi::ParseMessage(qmi::ByteSpan(resp), mv)) {
         out_err = qmi::err::kInternal;
-        LogLine("[WDS] pdp_id=%u START(apn='%s', IPv%u) transport error",
-                sess->pdp_id, sess->apn_name.c_str(), ip_family);
+        LogLine("[WDS] pdp_id=%u START(apn='%s', IPv%u, prof=%u, ct=%u) transport error",
+                sess->pdp_id, sess->apn_name.c_str(), ip_family, prof_idx, kWdsCallTypeEmbedded);
         return false;
     }
     uint32_t handle = 0;
@@ -408,16 +425,17 @@ bool BringUpWdsFamily(ipcr::QmiClient& cli, const ipcr::RouterAddress& wds_addr,
             vtype = qmi::LoadU16(t->data);
             vcode = qmi::LoadU16(t->data + 2);
         }
-        LogLine("[WDS] pdp_id=%u START(apn='%s', IPv%u) failed: err=%s(0x%04X) cer=%u verbose=(%u,%u)",
-                sess->pdp_id, sess->apn_name.c_str(), ip_family, qmi::ErrorName(out_err), out_err, cer, vtype, vcode);
+        LogLine("[WDS] pdp_id=%u START(apn='%s', IPv%u, prof=%u, ct=%u) failed: err=%s(0x%04X) cer=%u verbose=(%u,%u)",
+                sess->pdp_id, sess->apn_name.c_str(), ip_family, prof_idx, kWdsCallTypeEmbedded,
+                qmi::ErrorName(out_err), out_err, cer, vtype, vcode);
         return false;
     }
 
     sess->pkt_handle = handle;
     sess->wds_addr = wds_addr;
     sess->active = true;
-    LogLine("[WDS] pdp_id=%u START OK apn='%s' IPv%u mux=0x%02X handle=0x%08X",
-            sess->pdp_id, sess->apn_name.c_str(), ip_family, sess->mux_id, handle);
+    LogLine("[WDS] pdp_id=%u START OK apn='%s' IPv%u prof=%u ct=%u mux=0x%02X handle=0x%08X",
+            sess->pdp_id, sess->apn_name.c_str(), ip_family, prof_idx, kWdsCallTypeEmbedded, sess->mux_id, handle);
 
     // 5. WDS_GET_RUNTIME_SETTINGS (0x002D) incl. IP, DNS, GW, P-CSCF, MTU
     auto rt_req = qmi::BuildWdsGetRuntimeSettingsReq(cli.NextTxnId(), 0x00003FF0u);
@@ -577,6 +595,7 @@ void HandleImsdcmRequest(const ipcr::RouterAddress& from, qmi::ByteSpan raw, con
                 sess->mux_id = mux_id;
                 sess->apn_name = req.apn_name;
                 sess->apn_type = req.apn_type;
+                sess->profile_num = req.profile_num;
                 sess->req_family = req.family_type;
                 sess->has_seq_no = req.has_seq_no;
                 sess->seq_no = req.seq_no;
@@ -810,7 +829,794 @@ void ServerThreadProc(Options opt) {
     LogLine("[IMSDCM] Server stopped.");
 }
 
-void ImsaMonitorThreadProc(Options opt) {
+// ============================================================================
+// Stage 3D: Shared Phone State, Auto \\.\EpiAudioVoice Lifecycle & Named Pipe IPC
+// ============================================================================
+std::mutex g_phone_mtx;
+pipc::PhoneState g_phone;
+uint64_t g_last_start_fail_ms = 0;
+uint64_t g_last_start_sig = 0;
+
+std::mutex g_audio_mtx;  // Lock order: always g_audio_mtx BEFORE g_phone_mtx (never nested reverse).
+HANDLE g_audio_handle = INVALID_HANDLE_VALUE;
+
+struct PipeClient {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE write_event = nullptr;
+    HANDLE read_event = nullptr;
+    std::mutex write_mtx;
+    std::atomic<bool> closed{false};
+    std::thread worker;
+};
+
+std::mutex g_pipe_mtx;
+std::vector<std::shared_ptr<PipeClient>> g_pipe_clients;
+
+pipc::PhoneState SnapshotPhoneState() {
+    std::lock_guard<std::mutex> lk(g_phone_mtx);
+    return g_phone;
+}
+
+bool WritePipeLine(const std::shared_ptr<PipeClient>& c, const std::string& line_with_nl) {
+    if (!c || c->closed.load() || c->pipe == INVALID_HANDLE_VALUE) return false;
+    std::lock_guard<std::mutex> lk(c->write_mtx);
+    if (c->closed.load() || c->pipe == INVALID_HANDLE_VALUE) return false;
+
+    const char* ptr = line_with_nl.data();
+    size_t rem = line_with_nl.size();
+    while (rem > 0) {
+        ResetEvent(c->write_event);
+        OVERLAPPED ov{};
+        ov.hEvent = c->write_event;
+        DWORD written = 0;
+        const DWORD chunk = rem > 65536u ? 65536u : static_cast<DWORD>(rem);
+        BOOL ok = WriteFile(c->pipe, ptr, chunk, &written, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                c->closed.store(true);
+                return false;
+            }
+            const HANDLE evs[2] = {c->write_event, g_stop_event};
+            const DWORD w = WaitForMultipleObjects(g_stop_event ? 2 : 1, evs, FALSE, 500u);
+            if (w != WAIT_OBJECT_0) {
+                CancelIoEx(c->pipe, &ov);
+                GetOverlappedResult(c->pipe, &ov, &written, TRUE);
+                c->closed.store(true);
+                return false;
+            }
+            if (!GetOverlappedResult(c->pipe, &ov, &written, FALSE)) {
+                c->closed.store(true);
+                return false;
+            }
+        }
+        if (written == 0) {
+            c->closed.store(true);
+            return false;
+        }
+        ptr += written;
+        rem -= written;
+    }
+    return true;
+}
+
+void BroadcastState() {
+    const std::string payload = pipc::SerializeStateJson(SnapshotPhoneState(), GetTickCount64()) + "\n";
+    std::vector<std::shared_ptr<PipeClient>> targets;
+    {
+        std::lock_guard<std::mutex> lk(g_pipe_mtx);
+        targets = g_pipe_clients;
+    }
+    for (const auto& c : targets) {
+        if (!c->closed.load()) {
+            (void)WritePipeLine(c, payload);
+        }
+    }
+}
+
+uint64_t ComputeStartSignature(uint32_t session_id, const std::vector<pipc::CallEntry>& calls) {
+    uint64_t sig = static_cast<uint64_t>(session_id) << 56;
+    for (const auto& c : calls) {
+        if (pipc::IsCallAudioNeeded(c.state)) {
+            sig ^= (static_cast<uint64_t>(c.id) << ((c.id & 7u) * 6u)) ^ (static_cast<uint64_t>(c.state) << 48);
+        }
+    }
+    return sig;
+}
+
+void StopVoiceAudio(const char* reason) {
+    bool did_stop = false;
+    {
+        std::lock_guard<std::mutex> alk(g_audio_mtx);
+        if (g_audio_handle != INVALID_HANDLE_VALUE) {
+            EPIAUDIO_VOICE_STATUS st{};
+            DWORD ret = 0;
+            const BOOL ok = DeviceIoControl(g_audio_handle, IOCTL_EPIAUDIO_VOICE_STOP,
+                                            nullptr, 0, &st, sizeof(st), &ret, nullptr);
+            const DWORD werr = ok ? ERROR_SUCCESS : GetLastError();
+            LogLine("[AUDIO] STOP (%s): ok=%d win32=%lu overall=0x%08X step=%u dsp=0x%08X",
+                    reason ? reason : "auto", ok ? 1 : 0, static_cast<unsigned long>(werr),
+                    static_cast<unsigned>(st.Overall), st.LastStep, st.LastDspStatus);
+            CloseHandle(g_audio_handle);
+            g_audio_handle = INVALID_HANDLE_VALUE;
+            did_stop = true;
+        }
+    }
+
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        if (g_phone.audio.active || did_stop) {
+            g_phone.audio.active = false;
+            g_phone.audio.mute = false;
+            g_phone.audio.route = pipc::kRouteHandset;
+            g_last_start_sig = 0;
+            g_last_start_fail_ms = 0;
+            changed = true;
+        }
+    }
+    if (changed && (!reason || std::strcmp(reason, "daemon_exit") != 0)) {
+        BroadcastState();
+    }
+}
+
+void SyncVoiceAudio(const char* reason, uint32_t default_sub) {
+    bool need_start = false;
+    bool need_stop = false;
+    uint32_t sess_id = 0;
+    uint32_t route = pipc::kRouteHandset;
+    bool mute = false;
+    uint32_t vol = 1;
+    uint64_t sig = 0;
+    const uint64_t now_ms = GetTickCount64();
+
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        if (pipc::ShouldAutoStartAudio(g_phone.calls, g_phone.audio.active)) {
+            sess_id = pipc::ActiveAudioSessionId(g_phone.calls, default_sub);
+            sig = ComputeStartSignature(sess_id, g_phone.calls);
+            if (sig != g_last_start_sig || (now_ms - g_last_start_fail_ms) >= 3000ULL) {
+                need_start = true;
+                route = g_phone.audio.route;
+                mute = g_phone.audio.mute;
+                vol = g_phone.audio.vol;
+            }
+        } else if (pipc::ShouldAutoStopAudio(g_phone.calls, g_phone.audio.active)) {
+            need_stop = true;
+        }
+    }
+
+    if (need_stop) {
+        StopVoiceAudio(reason);
+        return;
+    }
+    if (!need_start) return;
+
+    int32_t err_code = 0;
+    bool started = false;
+    {
+        std::lock_guard<std::mutex> alk(g_audio_mtx);
+        if (g_audio_handle != INVALID_HANDLE_VALUE) {
+            started = true;
+        } else {
+            HANDLE h = CreateFileW(EPIAV_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                const DWORD werr = GetLastError();
+                err_code = -static_cast<int32_t>(werr);
+                LogLine("[AUDIO] START (%s): open %s failed (win32=%lu)",
+                        reason ? reason : "auto", "\\\\.\\EpiAudioVoice", static_cast<unsigned long>(werr));
+            } else {
+                EPIAUDIO_VOICE_START_INPUT in{};
+                in.SessionId = sess_id;
+                in.Route = route;
+                in.TxMute = mute ? 1u : 0u;
+                in.RxVolumeStep = vol;
+                in.Flags = 0;
+
+                EPIAUDIO_VOICE_STATUS st{};
+                DWORD ret = 0;
+                const BOOL ok = DeviceIoControl(h, IOCTL_EPIAUDIO_VOICE_START,
+                                                &in, sizeof(in), &st, sizeof(st), &ret, nullptr);
+                const DWORD werr = ok ? ERROR_SUCCESS : GetLastError();
+                if (ok && ret >= sizeof(st) && st.Overall >= 0) {
+                    g_audio_handle = h;
+                    started = true;
+                    err_code = 0;
+                    LogLine("[AUDIO] START OK (%s): sess=%u route=%s mute=%u vol=%u mvm=0x%04X cvs=0x%04X cvp=0x%04X "
+                            "cvd='%.31s' vol_dsp=0x%08X",
+                            reason ? reason : "auto", sess_id, pipc::RouteName(route), mute ? 1u : 0u, vol,
+                            st.MvmHandle, st.CvsHandle, st.CvpHandle, st.CvdVersion, st.VolStepDsp);
+                } else {
+                    err_code = (st.Overall != 0) ? st.Overall : -static_cast<int32_t>(werr ? werr : ERROR_GEN_FAILURE);
+                    LogLine("[AUDIO] START FAILED (%s): ok=%d win32=%lu ret=%lu overall=0x%08X step=%u dsp=0x%08X",
+                            reason ? reason : "auto", ok ? 1 : 0, static_cast<unsigned long>(werr),
+                            static_cast<unsigned long>(ret), static_cast<unsigned>(st.Overall),
+                            st.LastStep, st.LastDspStatus);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        g_phone.audio.active = started;
+        g_phone.audio.last_err = err_code;
+        if (started) {
+            g_last_start_sig = 0;
+            g_last_start_fail_ms = 0;
+        } else {
+            g_last_start_sig = sig;
+            g_last_start_fail_ms = GetTickCount64();
+        }
+    }
+    BroadcastState();
+}
+
+void ApplyAudioCommand(const pipc::ParsedCommand& cmd, bool& out_ok, int64_t& out_err, std::string& out_msg) {
+    out_ok = true;
+    out_err = 0;
+    out_msg.clear();
+
+    uint32_t route = pipc::kRouteHandset;
+    bool mute = false;
+    uint32_t vol = 1;
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        if (cmd.has_route) g_phone.audio.route = cmd.route;
+        if (cmd.has_mute) g_phone.audio.mute = cmd.mute;
+        if (cmd.has_vol) g_phone.audio.vol = cmd.vol;
+        route = g_phone.audio.route;
+        mute = g_phone.audio.mute;
+        vol = g_phone.audio.vol;
+        active = g_phone.audio.active;
+    }
+
+    int32_t last_err = 0;
+    if (active) {
+        std::lock_guard<std::mutex> alk(g_audio_mtx);
+        if (g_audio_handle != INVALID_HANDLE_VALUE) {
+            // Update route and mute separately from volume so VOL_STEP ADSP_EFAILED never blocks them.
+            const uint32_t rm_mask = (cmd.has_route ? EPIAV_UPD_ROUTE : 0u) |
+                                     (cmd.has_mute ? EPIAV_UPD_TX_MUTE : 0u);
+            if (rm_mask != 0) {
+                EPIAUDIO_VOICE_UPDATE_INPUT in{};
+                in.Mask = rm_mask;
+                in.Route = route;
+                in.TxMute = mute ? 1u : 0u;
+                in.RxVolumeStep = vol;
+                EPIAUDIO_VOICE_STATUS st{};
+                DWORD ret = 0;
+                const BOOL ok = DeviceIoControl(g_audio_handle, IOCTL_EPIAUDIO_VOICE_UPDATE,
+                                                &in, sizeof(in), &st, sizeof(st), &ret, nullptr);
+                const DWORD werr = ok ? ERROR_SUCCESS : GetLastError();
+                if (!ok || (ret >= sizeof(st) && st.Overall < 0)) {
+                    last_err = (st.Overall != 0) ? st.Overall : -static_cast<int32_t>(werr ? werr : ERROR_GEN_FAILURE);
+                    out_ok = false;
+                    out_err = last_err;
+                    out_msg = "route_or_mute_update_failed";
+                    LogLine("[AUDIO] UPDATE(route/mute) FAILED: win32=%lu overall=0x%08X step=%u dsp=0x%08X",
+                            static_cast<unsigned long>(werr), static_cast<unsigned>(st.Overall),
+                            st.LastStep, st.LastDspStatus);
+                } else {
+                    LogLine("[AUDIO] UPDATE OK: route=%s mute=%u", pipc::RouteName(route), mute ? 1u : 0u);
+                }
+            }
+
+            if (cmd.has_vol) {
+                EPIAUDIO_VOICE_UPDATE_INPUT in{};
+                in.Mask = EPIAV_UPD_RX_VOLUME;
+                in.Route = route;
+                in.TxMute = mute ? 1u : 0u;
+                in.RxVolumeStep = vol;
+                EPIAUDIO_VOICE_STATUS st{};
+                DWORD ret = 0;
+                const BOOL ok = DeviceIoControl(g_audio_handle, IOCTL_EPIAUDIO_VOICE_UPDATE,
+                                                &in, sizeof(in), &st, sizeof(st), &ret, nullptr);
+                const DWORD werr = ok ? ERROR_SUCCESS : GetLastError();
+                const bool dsp_vol_fail = (ret >= sizeof(st) && st.VolStepDsp != 0u && st.VolStepDsp != 0xFFFFFFFFu);
+                if (!ok || (ret >= sizeof(st) && st.Overall < 0) || dsp_vol_fail) {
+                    const int32_t verr = dsp_vol_fail
+                                             ? static_cast<int32_t>(st.VolStepDsp)
+                                             : ((st.Overall != 0) ? st.Overall
+                                                                  : -static_cast<int32_t>(werr ? werr : ERROR_GEN_FAILURE));
+                    last_err = verr;
+                    if (!cmd.has_route && !cmd.has_mute) {
+                        out_ok = false;
+                        out_err = verr;
+                    }
+                    if (!out_msg.empty()) out_msg += ";";
+                    out_msg += "vol_step_failed";
+                    LogLine("[AUDIO] UPDATE(vol=%u) FAILED: win32=%lu overall=0x%08X vol_dsp=0x%08X",
+                            vol, static_cast<unsigned long>(werr), static_cast<unsigned>(st.Overall), st.VolStepDsp);
+                } else {
+                    LogLine("[AUDIO] UPDATE OK: vol=%u", vol);
+                }
+            }
+        }
+    } else {
+        LogLine("[AUDIO] Saved desired state (inactive): route=%s mute=%u vol=%u",
+                pipc::RouteName(route), mute ? 1u : 0u, vol);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        g_phone.audio.last_err = last_err;
+    }
+    BroadcastState();
+}
+
+void SyncLegacyImsLocked() {
+    if (g_phone.ims_subs[0].registered) {
+        g_phone.ims = g_phone.ims_subs[0];
+    } else if (g_phone.ims_subs[1].registered) {
+        g_phone.ims = g_phone.ims_subs[1];
+    } else {
+        g_phone.ims = g_phone.ims_subs[0];
+    }
+}
+
+void UpdateImsFromReg(uint32_t sub_id, bool has_status, uint32_t status, bool has_rat, uint32_t rat) {
+    if (sub_id >= 2u) return;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        const pipc::ImsSnapshot before_sub = g_phone.ims_subs[sub_id];
+        const pipc::ImsSnapshot before_top = g_phone.ims;
+        if (has_status) {
+            g_phone.ims_subs[sub_id].status = status;
+            g_phone.ims_subs[sub_id].registered = (status == 2u);
+        }
+        if (has_rat) {
+            g_phone.ims_subs[sub_id].rat = rat;
+        }
+        SyncLegacyImsLocked();
+        changed = (g_phone.ims_subs[sub_id] != before_sub) || (g_phone.ims != before_top);
+    }
+    if (changed) BroadcastState();
+}
+
+void UpdateImsFromSrv(uint32_t sub_id, const qmi::ImsaSrvStatus& srv) {
+    if (sub_id >= 2u) return;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        const pipc::ImsSnapshot before_sub = g_phone.ims_subs[sub_id];
+        const pipc::ImsSnapshot before_top = g_phone.ims;
+        if (srv.voip_valid) g_phone.ims_subs[sub_id].voip = (srv.voip_status == 2u);
+        if (srv.sms_valid) g_phone.ims_subs[sub_id].smsoip = (srv.sms_status == 2u);
+        if (srv.voip_rat_valid) g_phone.ims_subs[sub_id].rat = srv.voip_rat;
+        SyncLegacyImsLocked();
+        changed = (g_phone.ims_subs[sub_id] != before_sub) || (g_phone.ims != before_top);
+    }
+    if (changed) BroadcastState();
+}
+
+void UpdateCallsAndAudio(uint8_t sub, const std::vector<qvoice::CallInfo>& calls, uint32_t default_sub,
+                         const char* reason) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        changed = pipc::UpdateCallTable(g_phone.calls, sub, calls, GetTickCount64());
+    }
+    SyncVoiceAudio(reason, default_sub);
+    if (changed) BroadcastState();
+}
+
+bool OpenAndBindVoiceCmd(ipcr::IpcrWinPort& port, ipcr::RouterService& svc, uint32_t sub_id,
+                         uint32_t timeout_ms, int64_t& out_err, std::string& out_msg) {
+    const DWORD oerr = port.Open();
+    if (oerr != ERROR_SUCCESS) {
+        out_err = -static_cast<int64_t>(oerr);
+        out_msg = "ipc_open_failed";
+        return false;
+    }
+    if (!FindServiceMpss(port, qmi::svc::kVoice, 2, svc) &&
+        !FindServiceMpss(port, qmi::svc::kVoice, 1, svc)) {
+        out_err = -static_cast<int64_t>(ERROR_NOT_FOUND);
+        out_msg = "voice_service_absent";
+        return false;
+    }
+    ipcr::QmiClient cli(port);
+    std::vector<uint8_t> resp;
+    qmi::MessageView mv;
+    qmi::ResultCode rc{};
+    auto breq = qvoice::BuildBindSubscriptionReq(cli.NextTxnId(), static_cast<uint8_t>(sub_id));
+    if (cli.Transact(svc.addr, qmi::ByteSpan(breq), resp, timeout_ms) != ipcr::TransportStatus::Ok ||
+        !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+        out_err = rc.error ? static_cast<int64_t>(rc.error) : qmi::err::kInternal;
+        out_msg = "voice_bind_failed";
+        return false;
+    }
+    return true;
+}
+
+void RefreshVoiceSubCalls(uint32_t sub_id, uint32_t default_sub, uint32_t timeout_ms) {
+    ipcr::IpcrWinPort port;
+    ipcr::RouterService svc{};
+    int64_t dummy_err = 0;
+    std::string dummy_msg;
+    if (!OpenAndBindVoiceCmd(port, svc, sub_id, timeout_ms, dummy_err, dummy_msg)) return;
+    ipcr::QmiClient cli(port);
+    std::vector<uint8_t> resp;
+    qmi::MessageView mv;
+    qmi::ResultCode rc{};
+    auto req = qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kVoiceGetAllCallInfo);
+    if (cli.Transact(svc.addr, qmi::ByteSpan(req), resp, timeout_ms) == ipcr::TransportStatus::Ok &&
+        qmi::ParseMessage(qmi::ByteSpan(resp), mv)) {
+        std::vector<qvoice::CallInfo> calls;
+        if (qvoice::ParseGetAllCallInfoResp(mv, rc, calls) && rc.Ok()) {
+            UpdateCallsAndAudio(static_cast<uint8_t>(sub_id), calls, default_sub, "cmd_refresh");
+        }
+    }
+    port.Close();
+}
+
+void HandlePipeCommand(const std::shared_ptr<PipeClient>& c, const std::string& line, const Options& opt) {
+    pipc::ParsedCommand cmd{};
+    std::string perr;
+    if (!pipc::ParseCommandJson(line, cmd, perr)) {
+        LogLine("[PIPE] Bad command '%s': %s", line.c_str(), perr.c_str());
+        (void)WritePipeLine(c, pipc::SerializeReplyJson(false, 0, "", false, -1, false, 0, perr) + "\n");
+        return;
+    }
+
+    const uint32_t sub = cmd.has_sub ? cmd.sub : opt.sub_id;
+    if (cmd.cmd == "status") {
+        (void)WritePipeLine(c, pipc::SerializeStateJson(SnapshotPhoneState(), GetTickCount64()) + "\n");
+        return;
+    }
+    if (cmd.cmd == "audio") {
+        bool ok = true;
+        int64_t err = 0;
+        std::string msg;
+        ApplyAudioCommand(cmd, ok, err, msg);
+        (void)WritePipeLine(c, pipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, ok, err, false, 0, msg) + "\n");
+        return;
+    }
+    if (cmd.cmd == "dial") {
+        const uint8_t call_type = (!cmd.has_volte || cmd.volte) ? qvoice::kCallTypeVoip : qvoice::kCallTypeVoice;
+        ipcr::IpcrWinPort port;
+        ipcr::RouterService svc{};
+        int64_t err = 0;
+        std::string msg;
+        bool ok = false;
+        uint8_t cid = 0;
+        bool has_cid = false;
+        if (OpenAndBindVoiceCmd(port, svc, sub, opt.timeout_ms, err, msg)) {
+            ipcr::QmiClient cli(port);
+            auto req = qvoice::BuildDialCallReq(cli.NextTxnId(), cmd.number, call_type);
+            std::vector<uint8_t> resp;
+            qmi::MessageView mv;
+            qmi::ResultCode rc{};
+            if (!req.empty() &&
+                cli.Transact(svc.addr, qmi::ByteSpan(req), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) &&
+                qvoice::ParseDialCallResp(mv, rc, cid, has_cid)) {
+                ok = rc.Ok();
+                err = rc.error;
+                if (!ok) msg = qmi::ErrorName(rc.error);
+            } else {
+                err = qmi::err::kInternal;
+                msg = "voice_dial_transport_error";
+            }
+            port.Close();
+        }
+        LogLine("[PIPE] DIAL '%s' type=0x%02X sub=%u -> ok=%d call_id=%u err=%lld",
+                cmd.number.c_str(), call_type, sub, ok ? 1 : 0, cid, static_cast<long long>(err));
+        (void)WritePipeLine(c, pipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, ok, err, has_cid, cid, msg) + "\n");
+        if (ok && sub != opt.sub_id) RefreshVoiceSubCalls(sub, opt.sub_id, opt.timeout_ms);
+        return;
+    }
+    if (cmd.cmd == "answer") {
+        ipcr::IpcrWinPort port;
+        ipcr::RouterService svc{};
+        int64_t err = 0;
+        std::string msg;
+        bool ok = false;
+        if (OpenAndBindVoiceCmd(port, svc, sub, opt.timeout_ms, err, msg)) {
+            ipcr::QmiClient cli(port);
+            const uint8_t call_type = cmd.volte ? qvoice::kCallTypeVoip : qvoice::kCallTypeVoice;
+            auto req = qvoice::BuildAnswerCallReq(cli.NextTxnId(), static_cast<uint8_t>(cmd.call_id),
+                                                  cmd.has_volte, call_type);
+            std::vector<uint8_t> resp;
+            qmi::MessageView mv;
+            qmi::ResultCode rc{};
+            if (cli.Transact(svc.addr, qmi::ByteSpan(req), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
+                ok = rc.Ok();
+                err = rc.error;
+                if (!ok) msg = qmi::ErrorName(rc.error);
+            } else {
+                err = qmi::err::kInternal;
+                msg = "voice_answer_transport_error";
+            }
+            port.Close();
+        }
+        LogLine("[PIPE] ANSWER call_id=%u sub=%u -> ok=%d err=%lld",
+                cmd.call_id, sub, ok ? 1 : 0, static_cast<long long>(err));
+        (void)WritePipeLine(c, pipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, ok, err, true, cmd.call_id, msg) + "\n");
+        if (ok && sub != opt.sub_id) RefreshVoiceSubCalls(sub, opt.sub_id, opt.timeout_ms);
+        return;
+    }
+    if (cmd.cmd == "end") {
+        struct EndTarget {
+            uint8_t id;
+            uint8_t sub;
+        };
+        std::vector<EndTarget> targets;
+        if (cmd.has_call_id && cmd.call_id != 0) {
+            targets.push_back({static_cast<uint8_t>(cmd.call_id), static_cast<uint8_t>(sub)});
+        } else {
+            const auto snap = SnapshotPhoneState();
+            for (const auto& ce : snap.calls) {
+                if (pipc::IsCallLive(ce.state) && (!cmd.has_sub || ce.sub == sub)) {
+                    targets.push_back({ce.id, ce.sub});
+                }
+            }
+        }
+        if (targets.empty()) {
+            (void)WritePipeLine(c, pipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, true, 0,
+                                                            false, 0, "no_active_calls") + "\n");
+            return;
+        }
+
+        bool all_ok = true;
+        int64_t last_err = 0;
+        std::string msg;
+        for (const auto& t : targets) {
+            ipcr::IpcrWinPort port;
+            ipcr::RouterService svc{};
+            int64_t err = 0;
+            std::string emsg;
+            bool ok = false;
+            if (OpenAndBindVoiceCmd(port, svc, t.sub, opt.timeout_ms, err, emsg)) {
+                ipcr::QmiClient cli(port);
+                auto req = qvoice::BuildEndCallReq(cli.NextTxnId(), t.id);
+                std::vector<uint8_t> resp;
+                qmi::MessageView mv;
+                qmi::ResultCode rc{};
+                if (cli.Transact(svc.addr, qmi::ByteSpan(req), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                    qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
+                    ok = rc.Ok();
+                    err = rc.error;
+                    if (!ok) emsg = qmi::ErrorName(rc.error);
+                } else {
+                    err = qmi::err::kInternal;
+                    emsg = "voice_end_transport_error";
+                }
+                port.Close();
+            }
+            LogLine("[PIPE] END call_id=%u sub=%u -> ok=%d err=%lld",
+                    t.id, t.sub, ok ? 1 : 0, static_cast<long long>(err));
+            if (!ok) {
+                all_ok = false;
+                last_err = err;
+                msg = emsg;
+            } else if (t.sub != opt.sub_id) {
+                RefreshVoiceSubCalls(t.sub, opt.sub_id, opt.timeout_ms);
+            }
+        }
+        (void)WritePipeLine(c, pipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, all_ok, last_err,
+                                                        cmd.has_call_id && cmd.call_id != 0, cmd.call_id, msg) + "\n");
+        return;
+    }
+    if (cmd.cmd == "dtmf") {
+        ipcr::IpcrWinPort port;
+        ipcr::RouterService svc{};
+        int64_t err = 0;
+        std::string msg;
+        bool ok = false;
+        if (OpenAndBindVoiceCmd(port, svc, sub, opt.timeout_ms, err, msg)) {
+            ipcr::QmiClient cli(port);
+            auto req = qvoice::BuildBurstDtmfReq(cli.NextTxnId(), static_cast<uint8_t>(cmd.call_id), cmd.digits);
+            std::vector<uint8_t> resp;
+            qmi::MessageView mv;
+            qmi::ResultCode rc{};
+            if (!req.empty() &&
+                cli.Transact(svc.addr, qmi::ByteSpan(req), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
+                ok = rc.Ok();
+                err = rc.error;
+                if (!ok) msg = qmi::ErrorName(rc.error);
+            } else {
+                err = qmi::err::kInternal;
+                msg = "voice_dtmf_transport_error";
+            }
+            port.Close();
+        }
+        LogLine("[PIPE] DTMF call_id=%u digits='%s' sub=%u -> ok=%d err=%lld",
+                cmd.call_id, cmd.digits.c_str(), sub, ok ? 1 : 0, static_cast<long long>(err));
+        (void)WritePipeLine(c, pipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, ok, err,
+                                                        true, cmd.call_id, msg) + "\n");
+        return;
+    }
+}
+
+void PipeClientThreadProc(std::shared_ptr<PipeClient> c, Options opt) {
+    LogLine("[PIPE] Client connected.");
+    (void)WritePipeLine(c, pipc::SerializeStateJson(SnapshotPhoneState(), GetTickCount64()) + "\n");
+
+    std::string buf;
+    buf.reserve(1024);
+    char chunk[512];
+    while (!c->closed.load() && WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0) {
+        ResetEvent(c->read_event);
+        OVERLAPPED ov{};
+        ov.hEvent = c->read_event;
+        DWORD got = 0;
+        const BOOL ok = ReadFile(c->pipe, chunk, sizeof(chunk), &got, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) break;
+            const HANDLE evs[2] = {c->read_event, g_stop_event};
+            const DWORD w = WaitForMultipleObjects(2, evs, FALSE, INFINITE);
+            if (w != WAIT_OBJECT_0) {
+                CancelIoEx(c->pipe, &ov);
+                GetOverlappedResult(c->pipe, &ov, &got, TRUE);
+                break;
+            }
+            if (!GetOverlappedResult(c->pipe, &ov, &got, FALSE)) break;
+        }
+        if (got == 0) break;
+
+        buf.append(chunk, got);
+        for (;;) {
+            const size_t nl = buf.find('\n');
+            if (nl == std::string::npos) {
+                if (buf.size() > pipc::kMaxLineBytes) {
+                    LogLine("[PIPE] Dropping oversized client line (%zu B).", buf.size());
+                    c->closed.store(true);
+                    break;
+                }
+                break;
+            }
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) HandlePipeCommand(c, line, opt);
+        }
+    }
+
+    c->closed.store(true);
+    {
+        std::lock_guard<std::mutex> wlk(c->write_mtx);
+        if (c->pipe != INVALID_HANDLE_VALUE) {
+            DisconnectNamedPipe(c->pipe);
+            CloseHandle(c->pipe);
+            c->pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+    LogLine("[PIPE] Client disconnected.");
+}
+
+void PruneClosedPipeClients() {
+    std::vector<std::shared_ptr<PipeClient>> done;
+    {
+        std::lock_guard<std::mutex> lk(g_pipe_mtx);
+        for (auto it = g_pipe_clients.begin(); it != g_pipe_clients.end();) {
+            if ((*it)->closed.load()) {
+                done.push_back(*it);
+                it = g_pipe_clients.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& c : done) {
+        if (c->worker.joinable()) c->worker.join();
+        if (c->read_event) CloseHandle(c->read_event);
+        if (c->write_event) CloseHandle(c->write_event);
+    }
+}
+
+void PipeServerThreadProc(Options opt) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        LogLine("[PIPE] ERROR: ConvertStringSecurityDescriptorToSecurityDescriptorW failed (%lu)",
+                static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    HANDLE conn_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!conn_ev) {
+        LocalFree(sd);
+        return;
+    }
+
+    LogLine("[PIPE] Listening on \\\\.\\pipe\\SpacewarPhone (max_clients=%u)", pipc::kMaxPipeClients);
+    while (WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0) {
+        PruneClosedPipeClients();
+        HANDLE hp = CreateNamedPipeW(
+            pipc::kPipePathW,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            pipc::kMaxPipeClients,
+            16384,
+            16384,
+            0,
+            &sa);
+        if (hp == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_BUSY) {
+                WaitForSingleObject(g_stop_event, 100u);
+                continue;
+            }
+            LogLine("[PIPE] ERROR: CreateNamedPipeW failed (%lu)", static_cast<unsigned long>(err));
+            WaitForSingleObject(g_stop_event, 500u);
+            continue;
+        }
+
+        ResetEvent(conn_ev);
+        OVERLAPPED ov{};
+        ov.hEvent = conn_ev;
+        BOOL connected = ConnectNamedPipe(hp, &ov);
+        if (!connected) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                const HANDLE evs[2] = {conn_ev, g_stop_event};
+                const DWORD w = WaitForMultipleObjects(2, evs, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(hp, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(hp, &ov, &dummy, TRUE);
+                    CloseHandle(hp);
+                    break;
+                }
+                DWORD dummy = 0;
+                connected = GetOverlappedResult(hp, &ov, &dummy, FALSE);
+            }
+        }
+        if (!connected) {
+            CloseHandle(hp);
+            continue;
+        }
+
+        auto c = std::make_shared<PipeClient>();
+        c->pipe = hp;
+        c->read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        c->write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!c->read_event || !c->write_event) {
+            if (c->read_event) CloseHandle(c->read_event);
+            if (c->write_event) CloseHandle(c->write_event);
+            DisconnectNamedPipe(hp);
+            CloseHandle(hp);
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pipe_mtx);
+            g_pipe_clients.push_back(c);
+        }
+        c->worker = std::thread(PipeClientThreadProc, c, opt);
+    }
+
+    // Join all active client threads cleanly before returning.
+    std::vector<std::shared_ptr<PipeClient>> remaining;
+    {
+        std::lock_guard<std::mutex> lk(g_pipe_mtx);
+        remaining.swap(g_pipe_clients);
+    }
+    for (const auto& c : remaining) {
+        c->closed.store(true);
+        if (c->worker.joinable()) c->worker.join();
+        if (c->read_event) CloseHandle(c->read_event);
+        if (c->write_event) CloseHandle(c->write_event);
+    }
+    CloseHandle(conn_ev);
+    LocalFree(sd);
+    LogLine("[PIPE] Server stopped.");
+}
+
+void ImsaMonitorThreadProc(Options opt, uint32_t sub_id) {
     ipcr::IpcrWinPort port;
     if (port.Open() != ERROR_SUCCESS) return;
     port.SetWakeEvent(g_stop_event);
@@ -823,7 +1629,7 @@ void ImsaMonitorThreadProc(Options opt) {
         ipcr::RouterService svc{};
         if (!FindServiceMpss(port, qmi::svc::kImsa, 1, svc)) {
             if (bound) {
-                LogLine("[IMSA] Service disappeared; resetting monitor.");
+                LogLine("[IMSA sub=%u] Service disappeared; resetting monitor.", sub_id);
                 bound = false;
             }
             if (WaitForSingleObject(g_stop_event, 1000u) == WAIT_OBJECT_0) break;
@@ -833,25 +1639,29 @@ void ImsaMonitorThreadProc(Options opt) {
             std::vector<uint8_t> resp;
             qmi::MessageView mv;
             qmi::ResultCode rc{};
-            auto breq = qims::BuildImsaBindSubscriptionReq(cli.NextTxnId(), opt.sub_id);
+            auto breq = qims::BuildImsaBindSubscriptionReq(cli.NextTxnId(), sub_id);
             if (cli.Transact(svc.addr, qmi::ByteSpan(breq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
-                LogLine("[IMSA] BIND_SUB(0x33, sub=%u): rc=%u err=%s(0x%04X)",
-                        opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+                LogLine("[IMSA sub=%u] BIND_SUB(0x33, sub=%u): rc=%u err=%s(0x%04X)",
+                        sub_id, sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
             }
             auto ireq = qims::BuildImsaIndRegReq(cli.NextTxnId());
             if (cli.Transact(svc.addr, qmi::ByteSpan(ireq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
-                LogLine("[IMSA] IND_REG(0x22): rc=%u err=%s(0x%04X)",
-                        rc.result, qmi::ErrorName(rc.error), rc.error);
+                LogLine("[IMSA sub=%u] IND_REG(0x22): rc=%u err=%s(0x%04X)",
+                        sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
             }
             auto rreq = qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kImsaGetRegStatus);
             if (cli.Transact(svc.addr, qmi::ByteSpan(rreq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv)) {
                 qmi::ImsaRegStatus reg{};
                 if (qmi::ParseImsaRegStatusResp(mv, rc, reg)) {
-                    LogLine("[IMSA] Initial REG: rc=%u err=%s status=%s(%u) legacy=%u err_code=%u '%s'",
-                            rc.result, qmi::ErrorName(rc.error),
+                    uint32_t rat = 0;
+                    bool has_rat = false;
+                    if (const auto* t = mv.FindTlv(0x14); t && t->AsU32(rat)) has_rat = true;
+                    UpdateImsFromReg(sub_id, reg.has_status, reg.status, has_rat, rat);
+                    LogLine("[IMSA sub=%u] Initial REG: rc=%u err=%s status=%s(%u) legacy=%u err_code=%u '%s'",
+                            sub_id, rc.result, qmi::ErrorName(rc.error),
                             qmi::ImsaRegStatusName(reg.status), reg.status, reg.legacy_registered,
                             reg.error_code, reg.error_string.c_str());
                 }
@@ -861,7 +1671,9 @@ void ImsaMonitorThreadProc(Options opt) {
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv)) {
                 qmi::ImsaSrvStatus srv{};
                 if (qmi::ParseImsaSrvStatusResp(mv, rc, srv) && rc.Ok()) {
-                    LogLine("[IMSA] Initial SRV: VoIP=%s(%s) SMS=%s(%s) VT=%s(%s)",
+                    UpdateImsFromSrv(sub_id, srv);
+                    LogLine("[IMSA sub=%u] Initial SRV: VoIP=%s(%s) SMS=%s(%s) VT=%s(%s)",
+                            sub_id,
                             srv.voip_valid ? qmi::ImsaServiceStateName(srv.voip_status) : "-",
                             srv.voip_rat_valid ? qims::ImsaRatName(srv.voip_rat) : "-",
                             srv.sms_valid ? qmi::ImsaServiceStateName(srv.sms_status) : "-",
@@ -882,14 +1694,17 @@ void ImsaMonitorThreadProc(Options opt) {
         if (mv.header.msg_id == qmi::msg::kImsaRegStatusInd) {
             qims::ImsaRegStatusInfo reg{};
             if (qims::ParseImsaRegStatusInd(mv, reg)) {
-                LogLine("[IMSA] REG_STATUS_IND: status=%s(%u) legacy=%u rat=%s(%u) err=%u '%s'",
-                        qmi::ImsaRegStatusName(reg.status), reg.status, reg.legacy_registered,
+                UpdateImsFromReg(sub_id, reg.has_status, reg.status, reg.has_rat, reg.rat);
+                LogLine("[IMSA sub=%u] REG_STATUS_IND: status=%s(%u) legacy=%u rat=%s(%u) err=%u '%s'",
+                        sub_id, qmi::ImsaRegStatusName(reg.status), reg.status, reg.legacy_registered,
                         qims::ImsaRatName(reg.rat), reg.rat, reg.error_code, reg.error_string.c_str());
             }
         } else if (mv.header.msg_id == qmi::msg::kImsaSrvStatusInd) {
             qmi::ImsaSrvStatus srv{};
             if (qims::ParseImsaSrvStatusInd(mv, srv)) {
-                LogLine("[IMSA] SRV_STATUS_IND: VoIP=%s(%s) SMS=%s(%s) VT=%s(%s)",
+                UpdateImsFromSrv(sub_id, srv);
+                LogLine("[IMSA sub=%u] SRV_STATUS_IND: VoIP=%s(%s) SMS=%s(%s) VT=%s(%s)",
+                        sub_id,
                         srv.voip_valid ? qmi::ImsaServiceStateName(srv.voip_status) : "-",
                         srv.voip_rat_valid ? qims::ImsaRatName(srv.voip_rat) : "-",
                         srv.sms_valid ? qmi::ImsaServiceStateName(srv.sms_status) : "-",
@@ -898,13 +1713,13 @@ void ImsaMonitorThreadProc(Options opt) {
                         srv.vt_rat_valid ? qims::ImsaRatName(srv.vt_rat) : "-");
             }
         } else if (opt.verbose) {
-            LogLine("[IMSA] IND 0x%04X (%zu B)", mv.header.msg_id, pkt.size());
+            LogLine("[IMSA sub=%u] IND 0x%04X (%zu B)", sub_id, mv.header.msg_id, pkt.size());
         }
     }
     port.Close();
 }
 
-void VoiceMonitorThreadProc(Options opt) {
+void VoiceMonitorThreadProc(Options opt, uint32_t sub_id) {
     ipcr::IpcrWinPort port;
     if (port.Open() != ERROR_SUCCESS) return;
     port.SetWakeEvent(g_stop_event);
@@ -918,7 +1733,7 @@ void VoiceMonitorThreadProc(Options opt) {
         if (!FindServiceMpss(port, qmi::svc::kVoice, 2, svc) &&
             !FindServiceMpss(port, qmi::svc::kVoice, 1, svc)) {
             if (bound) {
-                LogLine("[VOICE] Service disappeared; resetting monitor.");
+                LogLine("[VOICE sub=%u] Service disappeared; resetting monitor.", sub_id);
                 bound = false;
             }
             if (WaitForSingleObject(g_stop_event, 1000u) == WAIT_OBJECT_0) break;
@@ -928,24 +1743,25 @@ void VoiceMonitorThreadProc(Options opt) {
             std::vector<uint8_t> resp;
             qmi::MessageView mv;
             qmi::ResultCode rc{};
-            auto breq = qvoice::BuildBindSubscriptionReq(cli.NextTxnId(), static_cast<uint8_t>(opt.sub_id));
+            auto breq = qvoice::BuildBindSubscriptionReq(cli.NextTxnId(), static_cast<uint8_t>(sub_id));
             if (cli.Transact(svc.addr, qmi::ByteSpan(breq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
-                LogLine("[VOICE] BIND_SUB(0x44, sub=%u): rc=%u err=%s(0x%04X)",
-                        opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+                LogLine("[VOICE sub=%u] BIND_SUB(0x44, sub=%u): rc=%u err=%s(0x%04X)",
+                        sub_id, sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
             }
             auto ireq = qvoice::BuildIndRegReq(cli.NextTxnId());
             if (cli.Transact(svc.addr, qmi::ByteSpan(ireq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
-                LogLine("[VOICE] IND_REG(0x03): rc=%u err=%s(0x%04X)",
-                        rc.result, qmi::ErrorName(rc.error), rc.error);
+                LogLine("[VOICE sub=%u] IND_REG(0x03): rc=%u err=%s(0x%04X)",
+                        sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
             }
             auto creq = qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kVoiceGetAllCallInfo);
             if (cli.Transact(svc.addr, qmi::ByteSpan(creq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
                 qmi::ParseMessage(qmi::ByteSpan(resp), mv)) {
                 std::vector<qvoice::CallInfo> calls;
                 if (qvoice::ParseGetAllCallInfoResp(mv, rc, calls) && rc.Ok()) {
-                    LogLine("[VOICE] Initial calls: %zu", calls.size());
+                    LogLine("[VOICE sub=%u] Initial calls: %zu", sub_id, calls.size());
+                    UpdateCallsAndAudio(static_cast<uint8_t>(sub_id), calls, opt.sub_id, "initial_calls");
                 }
             }
             bound = true;
@@ -961,15 +1777,16 @@ void VoiceMonitorThreadProc(Options opt) {
             std::vector<qvoice::CallInfo> calls;
             if (qvoice::ParseAllCallStatusInd(mv, calls)) {
                 for (const auto& c : calls) {
-                    LogLine("[VOICE] CALL_STATUS_IND id=%u state=%s(%u) type=%s(%u) dir=%s(%u) mode=%s(%u) num='%s'",
-                            c.call_id, qvoice::CallStateName(c.call_state), c.call_state,
+                    LogLine("[VOICE sub=%u] CALL_STATUS_IND id=%u state=%s(%u) type=%s(%u) dir=%s(%u) mode=%s(%u) num='%s'",
+                            sub_id, c.call_id, qvoice::CallStateName(c.call_state), c.call_state,
                             qvoice::CallTypeName(c.call_type), c.call_type,
                             qvoice::CallDirectionName(c.direction), c.direction,
                             qvoice::CallModeName(c.mode), c.mode, c.remote_number.c_str());
                 }
+                UpdateCallsAndAudio(static_cast<uint8_t>(sub_id), calls, opt.sub_id, "call_status_ind");
             }
         } else if (opt.verbose) {
-            LogLine("[VOICE] IND 0x%04X (%zu B)", mv.header.msg_id, pkt.size());
+            LogLine("[VOICE sub=%u] IND 0x%04X (%zu B)", sub_id, mv.header.msg_id, pkt.size());
         }
     }
     port.Close();
@@ -983,8 +1800,9 @@ void PrintDryRun(const Options& opt) {
     std::printf("[epiimsd] Dry-run OK: svc=0x%04X ver=%u sub=%u ep_type=%u iface=%u mux=0x%02X..0x%02X\n",
                 qdcm::kServiceId, qdcm::kServiceVersion, opt.sub_id, opt.ep_type, opt.iface_id,
                 opt.mux_base, static_cast<unsigned>(opt.mux_base + opt.mux_count - 1));
-    std::printf("  sample rsp=%zu B, ind=%zu B (ip='%s'), wlan_tz_rsp=%zu B\n",
-                rsp.size(), ind.size(), v6.ip_ascii.c_str(), tz.size());
+    std::printf("  sample rsp=%zu B, ind=%zu B (ip='%s'), wlan_tz_rsp=%zu B, voice_status=%zu B\n",
+                rsp.size(), ind.size(), v6.ip_ascii.c_str(), tz.size(), sizeof(EPIAUDIO_VOICE_STATUS));
+    std::printf("  sample state=%s\n", pipc::SerializeStateJson(pipc::PhoneState{}, 0).c_str());
 }
 
 }  // namespace
@@ -1027,13 +1845,20 @@ int main(int argc, char** argv) {
             opt.mux_base, static_cast<unsigned>(opt.mux_base + opt.mux_count - 1), opt.fallback_v4 ? 1u : 0u);
 
     std::thread srv(ServerThreadProc, opt);
-    std::thread imsa(ImsaMonitorThreadProc, opt);
-    std::thread voice(VoiceMonitorThreadProc, opt);
+    std::thread imsa0(ImsaMonitorThreadProc, opt, 0u);
+    std::thread imsa1(ImsaMonitorThreadProc, opt, 1u);
+    std::thread voice0(VoiceMonitorThreadProc, opt, 0u);
+    std::thread voice1(VoiceMonitorThreadProc, opt, 1u);
+    std::thread pipe(PipeServerThreadProc, opt);
 
     srv.join();
     SetEvent(g_stop_event);
-    imsa.join();
-    voice.join();
+    pipe.join();
+    imsa0.join();
+    imsa1.join();
+    voice0.join();
+    voice1.join();
+    StopVoiceAudio("daemon_exit");
 
     CloseHandle(g_stop_event);
     g_stop_event = nullptr;

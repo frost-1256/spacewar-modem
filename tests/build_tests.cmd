@@ -17,7 +17,7 @@ set "LIB=%LIB%;%KIT%\Lib\%VER%\ucrt\x64;%KIT%\Lib\%VER%\um\x64"
 
 for %%D in ("%~dp0..") do set "ROOT=%%~fD"
 set "TESTS=%~1"
-if not defined TESTS set "TESTS=qmi_wire_test qmi_ims_test rmtfs_cow_test rmtfs_mem_test qmap_wire_test mbim_wire_test cli_smoke"
+if not defined TESTS set "TESTS=qmi_wire_test qmi_ims_test phone_ipc_test rmtfs_cow_test rmtfs_mem_test qmap_wire_test mbim_wire_test cli_smoke"
 
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo ALL_HOST_TESTS_PASSED: %TESTS%
@@ -42,7 +42,7 @@ cl /nologo /EHsc /W4 /WX /O2 /std:c++17 /permissive- /utf-8 /MT /D_WIN32_WINNT=0
  "%ROOT%\src\rmtfs\epirmtfs.cpp" "%ROOT%\src\transport\ipcr_win.cpp" kernel32.lib || exit /b 1
 cl /nologo /EHsc /W4 /WX /O2 /std:c++17 /permissive- /utf-8 /MT /D_WIN32_WINNT=0x0A00 ^
  /Fo"%OUT%\\" /Fe"%OUT%\epiimsd_x64.exe" ^
- "%ROOT%\src\ims\epiimsd.cpp" "%ROOT%\src\transport\ipcr_win.cpp" kernel32.lib || exit /b 1
+ "%ROOT%\src\ims\epiimsd.cpp" "%ROOT%\src\transport\ipcr_win.cpp" kernel32.lib advapi32.lib || exit /b 1
 
 call :expect_probe 2 || exit /b 1
 call :expect_probe 2 bogus || exit /b 1

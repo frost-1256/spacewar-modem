@@ -59,7 +59,7 @@ echo [4/6] Link epimodemd.exe (ARM64 native Windows Service)
 
 echo [5/6] Link epiimsd.exe (ARM64 IMSDCM CSI server + IMSA/VOICE monitor)
 "%BIN%\link.exe" %LFLAGS% %LIBS% /PDB:"%OUT%\epiimsd.pdb" /OUT:"%OUT%\epiimsd.exe" ^
- "%OBJ%\epiimsd.obj" "%OBJ%\ipcr_win.obj" kernel32.lib || exit /b 1
+ "%OBJ%\epiimsd.obj" "%OBJ%\ipcr_win.obj" kernel32.lib advapi32.lib || exit /b 1
 
 if defined CERT (
   echo [Sign] Signing with thumbprint %CERT%

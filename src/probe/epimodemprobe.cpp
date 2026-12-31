@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/phone_ipc.hxx"
 #include "../common/qmi_ims.hxx"
 #include "../common/qmi_services.hxx"
 #include "../common/qmi_wire.hxx"
@@ -66,6 +67,19 @@ struct CliOptions {
     std::string dtmf_digits;
     std::string hex_pdu;
     bool sms_on_ims = false;
+    bool has_sub = false;
+    // WMS delete options
+    bool has_sms_del_storage = false;
+    uint8_t sms_del_storage = 0;  // 0=UIM, 1=NV
+    bool has_sms_del_index = false;
+    uint32_t sms_del_index = 0;
+    // Stage 3D \\.\pipe\SpacewarPhone client options
+    bool has_phone_route = false;
+    uint32_t phone_route = epi::modem::phone_ipc::kRouteHandset;
+    bool has_phone_mute = false;
+    bool phone_mute = false;
+    bool has_phone_vol = false;
+    uint32_t phone_vol = 1;
 };
 
 void PrintUsage() {
@@ -91,6 +105,11 @@ void PrintUsage() {
         "  voice-end      End call: voice-end <call_id> [--sub 0|1]\n"
         "  voice-dtmf     Send burst DTMF: voice-dtmf <call_id> <digits> [--sub 0|1]\n"
         "  wms-send-pdu   Send raw GW_PP SMS PDU (WMS 0x20): wms-send-pdu <hex_pdu> [--ims] [--sub 0|1]\n"
+        "  wms-delete     Delete SMS (WMS 0x24): wms-delete <uim|nv> <index> [--sub 0|1]\n"
+        "  phone-status   Query epiimsd via \\\\.\\pipe\\SpacewarPhone\n"
+        "  phone-dial     Dial via epiimsd: phone-dial <number> [--cs|--volte] [--sub 0|1]\n"
+        "  phone-end      End call(s) via epiimsd: phone-end [call_id] [--sub 0|1]\n"
+        "  phone-audio    Set voice audio via epiimsd: [--route handset|speaker] [--mute 0|1] [--vol 0..7]\n"
         "  all            Run all read-only probes sequentially\n"
         "  scan-all       Brute-scan QMI service IDs 0x0001..0x0060 & 0x0300..0x0310 (ver 0..2)\n"
         "  ssctl-restart  Send QMI_SSCTL_RESTART_REQ (0x0020) to MPSS (node=0) for clean SSR\n"
@@ -1136,6 +1155,165 @@ bool RunWmsSendPdu(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptio
     return rc.Ok();
 }
 
+bool RunWmsDelete(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    const char* sname = (opt.sms_del_storage == 0) ? "UIM" : "NV";
+    std::printf("=== WMS_DELETE (0x0024) storage=%s(%u) index=%u mode=GW(1) sub=%u ===\n",
+                sname, opt.sms_del_storage, opt.sms_del_index, opt.sub_id);
+    ipcr::RouterService svc{};
+    if (!FindServiceMpss(port, qmi::svc::kWms, 1, svc)) {
+        std::printf("  WMS (0x0005) not found.\n");
+        return false;
+    }
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    auto breq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsBindSubscription)
+                    .AddU8(0x01, static_cast<uint8_t>(opt.sub_id))
+                    .Finish();
+    if (DoQmi(cli, svc.addr, breq, mv, raw, opt) && qmi::ParseResultCode(mv, rc)) {
+        std::printf("  WMS_BIND_SUBSCRIPTION(0x4C, sub=%u): rc=%u err=%s (0x%04X)\n",
+                    opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+    }
+
+    // Verified SM7325 libqmiservices.so WMS_DELETE (0x0024):
+    //   MAN 0x01 u8 storage_type (0=UIM, 1=NV)
+    //   OPT 0x10 u32 memory_index
+    //   OPT 0x12 u8 message_mode (1=GW)
+    auto req = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsDelete)
+                   .AddU8(0x01, opt.sms_del_storage)
+                   .AddU32(0x10, opt.sms_del_index)
+                   .AddU8(0x12, 1u)
+                   .Finish();
+    if (!DoQmi(cli, svc.addr, req, mv, raw, opt) || !qmi::ParseResultCode(mv, rc)) {
+        std::printf("  Failed to parse WMS_DELETE response.\n");
+        return false;
+    }
+    std::printf("  WMS_DELETE(0x24): rc=%u err=%s (0x%04X)\n",
+                rc.result, qmi::ErrorName(rc.error), rc.error);
+    DumpTlvs(mv);
+    return rc.Ok();
+}
+
+int RunPhonePipeCmd(const CliOptions& opt) {
+    namespace pipc = epi::modem::phone_ipc;
+    std::string payload;
+    bool expect_reply = true;
+    char numbuf[64];
+    if (opt.command == "phone-status") {
+        payload = "{\"cmd\":\"status\",\"req_id\":1}\n";
+        expect_reply = false;
+    } else if (opt.command == "phone-dial") {
+        payload = "{\"cmd\":\"dial\",\"number\":\"";
+        payload += pipc::JsonEscape(opt.dial_number);
+        const bool is_volte = (!opt.has_dial_call_type || opt.dial_call_type == qmi::ims::voice::kCallTypeVoip);
+        payload += is_volte ? "\",\"volte\":true" : "\",\"volte\":false";
+        if (opt.has_sub) {
+            std::snprintf(numbuf, sizeof(numbuf), ",\"sub\":%u", opt.sub_id);
+            payload += numbuf;
+        }
+        payload += ",\"req_id\":1}\n";
+    } else if (opt.command == "phone-end") {
+        payload = "{\"cmd\":\"end\"";
+        if (opt.call_id != 0) {
+            std::snprintf(numbuf, sizeof(numbuf), ",\"call_id\":%u", static_cast<unsigned>(opt.call_id));
+            payload += numbuf;
+        }
+        if (opt.has_sub) {
+            std::snprintf(numbuf, sizeof(numbuf), ",\"sub\":%u", opt.sub_id);
+            payload += numbuf;
+        }
+        payload += ",\"req_id\":1}\n";
+    } else if (opt.command == "phone-audio") {
+        payload = "{\"cmd\":\"audio\"";
+        if (opt.has_phone_route) {
+            payload += ",\"route\":\"";
+            payload += pipc::RouteName(opt.phone_route);
+            payload += "\"";
+        }
+        if (opt.has_phone_mute) {
+            payload += opt.phone_mute ? ",\"mute\":true" : ",\"mute\":false";
+        }
+        if (opt.has_phone_vol) {
+            std::snprintf(numbuf, sizeof(numbuf), ",\"vol\":%u", opt.phone_vol);
+            payload += numbuf;
+        }
+        payload += ",\"req_id\":1}\n";
+    } else {
+        return 2;
+    }
+
+    HANDLE hp = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        hp = CreateFileW(pipc::kPipePathW, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                         OPEN_EXISTING, 0, nullptr);
+        if (hp != INVALID_HANDLE_VALUE) break;
+        const DWORD e = GetLastError();
+        if (e != ERROR_PIPE_BUSY) break;
+        (void)WaitNamedPipeW(pipc::kPipePathW, 1000u);
+    }
+    if (hp == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "ERROR: Failed to connect to %s (Win32 error %lu).\n",
+                     pipc::kPipePathA, static_cast<unsigned long>(GetLastError()));
+        return 3;
+    }
+
+    DWORD written = 0;
+    if (!WriteFile(hp, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) ||
+        written != static_cast<DWORD>(payload.size())) {
+        std::fprintf(stderr, "ERROR: WriteFile to pipe failed (%lu).\n",
+                     static_cast<unsigned long>(GetLastError()));
+        CloseHandle(hp);
+        return 1;
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(opt.timeout_ms);
+    std::string buf;
+    bool got_ok = false;
+    bool saw_response = false;
+    while (GetTickCount64() < deadline && !saw_response) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(hp, nullptr, 0, nullptr, &avail, nullptr)) break;
+        if (avail == 0) {
+            Sleep(20u);
+            continue;
+        }
+        char chunk[512];
+        DWORD to_read = avail < sizeof(chunk) ? avail : static_cast<DWORD>(sizeof(chunk));
+        DWORD got = 0;
+        if (!ReadFile(hp, chunk, to_read, &got, nullptr) || got == 0) break;
+        buf.append(chunk, got);
+        for (;;) {
+            const size_t nl = buf.find('\n');
+            if (nl == std::string::npos) break;
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            std::printf("%s\n", line.c_str());
+            if (!expect_reply) {
+                if (line.find("\"type\":\"state\"") != std::string::npos) {
+                    got_ok = true;
+                    saw_response = true;
+                    break;
+                }
+            } else {
+                if (line.find("\"type\":\"reply\"") != std::string::npos) {
+                    got_ok = (line.find("\"ok\":true") != std::string::npos);
+                    saw_response = true;
+                    break;
+                }
+            }
+        }
+    }
+    CloseHandle(hp);
+    if (!saw_response) {
+        std::fprintf(stderr, "ERROR: Timed out waiting for %s response from epiimsd.\n",
+                     expect_reply ? "reply" : "state");
+        return 1;
+    }
+    return got_ok ? 0 : 1;
+}
+
 void RunIms(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
     std::printf("=== IMSA IMS Registration & Services ===\n");
     ipcr::RouterService svc{};
@@ -1759,6 +1937,19 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
         } else if (std::strcmp(a, "--sub") == 0 && i + 1 < argc) {
             if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
             opt.sub_id = val;
+            opt.has_sub = true;
+        } else if (std::strcmp(a, "--route") == 0 && i + 1 < argc) {
+            const std::string rs = argv[++i];
+            if (!epi::modem::phone_ipc::ParseRouteName(rs, opt.phone_route)) return false;
+            opt.has_phone_route = true;
+        } else if (std::strcmp(a, "--mute") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
+            opt.phone_mute = (val != 0);
+            opt.has_phone_mute = true;
+        } else if (std::strcmp(a, "--vol") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > epi::modem::phone_ipc::kMaxVolStep) return false;
+            opt.phone_vol = val;
+            opt.has_phone_vol = true;
         } else if (std::strcmp(a, "--volte") == 0) {
             if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
                 if (!ParseU32Arg(argv[++i], val)) return false;
@@ -1801,12 +1992,34 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
             opt.sms_tlv = static_cast<uint8_t>(val);
         } else if (a[0] != '-' && opt.command.empty()) {
             opt.command = a;
-        } else if (a[0] != '-' && opt.command == "voice-dial" && opt.dial_number.empty()) {
+        } else if (a[0] != '-' && (opt.command == "voice-dial" || opt.command == "phone-dial") &&
+                   opt.dial_number.empty()) {
             opt.dial_number = a;
         } else if (a[0] != '-' && (opt.command == "voice-answer" || opt.command == "voice-end") &&
                    opt.call_id == 0) {
             if (!ParseU32Arg(a, val) || val == 0 || val > 255) return false;
             opt.call_id = static_cast<uint8_t>(val);
+        } else if (a[0] != '-' && opt.command == "phone-end" && opt.call_id == 0) {
+            if (!ParseU32Arg(a, val) || val > 255) return false;
+            opt.call_id = static_cast<uint8_t>(val);
+        } else if (a[0] != '-' && opt.command == "wms-delete") {
+            if (!opt.has_sms_del_storage) {
+                if (std::strcmp(a, "uim") == 0 || std::strcmp(a, "UIM") == 0) {
+                    opt.sms_del_storage = 0;
+                    opt.has_sms_del_storage = true;
+                } else if (std::strcmp(a, "nv") == 0 || std::strcmp(a, "NV") == 0) {
+                    opt.sms_del_storage = 1;
+                    opt.has_sms_del_storage = true;
+                } else {
+                    return false;
+                }
+            } else if (!opt.has_sms_del_index) {
+                if (!ParseU32Arg(a, val)) return false;
+                opt.sms_del_index = val;
+                opt.has_sms_del_index = true;
+            } else {
+                return false;
+            }
         } else if (a[0] != '-' && opt.command == "voice-dtmf") {
             if (opt.call_id == 0) {
                 if (!ParseU32Arg(a, val) || val == 0 || val > 255) return false;
@@ -1829,11 +2042,18 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
     if ((opt.command == "voice-answer" || opt.command == "voice-end") && opt.call_id == 0) return false;
     if (opt.command == "voice-dtmf" && (opt.call_id == 0 || opt.dtmf_digits.empty())) return false;
     if (opt.command == "wms-send-pdu" && opt.hex_pdu.empty()) return false;
+    if (opt.command == "wms-delete" && (!opt.has_sms_del_storage || !opt.has_sms_del_index)) return false;
+    if (opt.command == "phone-dial" && opt.dial_number.empty()) return false;
+    if (opt.command == "phone-audio" && !opt.has_phone_route && !opt.has_phone_mute && !opt.has_phone_vol) {
+        return false;
+    }
     return opt.command == "check" || opt.command == "info" || opt.command == "sim" || opt.command == "net" ||
            opt.command == "pdc" || opt.command == "ims" || opt.command == "wms" || opt.command == "5g" ||
            opt.command == "imss" || opt.command == "imss-enable" || opt.command == "voice" ||
            opt.command == "voice-dial" || opt.command == "voice-answer" || opt.command == "voice-end" ||
-           opt.command == "voice-dtmf" || opt.command == "wms-send-pdu" || opt.command == "all" ||
+           opt.command == "voice-dtmf" || opt.command == "wms-send-pdu" || opt.command == "wms-delete" ||
+           opt.command == "phone-status" || opt.command == "phone-dial" || opt.command == "phone-end" ||
+           opt.command == "phone-audio" || opt.command == "all" ||
            opt.command == "scan-all" || opt.command == "ssctl-restart" || opt.command == "online" ||
            opt.command == "lpm" || opt.command == "diag-rf" || opt.command == "wds-profiles" ||
            opt.command == "set-attach-apn" || opt.command == "wds-test-data" || opt.command == "dds-get" ||
@@ -1847,6 +2067,11 @@ int main(int argc, char** argv) {
     if (!ParseArgs(argc, argv, opt)) {
         PrintUsage();
         return 2;
+    }
+
+    if (opt.command == "phone-status" || opt.command == "phone-dial" ||
+        opt.command == "phone-end" || opt.command == "phone-audio") {
+        return RunPhonePipeCmd(opt);
     }
 
     ipcr::IpcrWinPort port;
@@ -1890,6 +2115,8 @@ int main(int argc, char** argv) {
         if (!RunVoiceDtmf(port, cli, opt)) rc = 1;
     } else if (opt.command == "wms-send-pdu") {
         if (!RunWmsSendPdu(port, cli, opt)) rc = 1;
+    } else if (opt.command == "wms-delete") {
+        if (!RunWmsDelete(port, cli, opt)) rc = 1;
     } else if (opt.command == "scan-all") {
         RunScanAll(port);
     } else if (opt.command == "ssctl-restart") {

@@ -1064,7 +1064,8 @@ inline std::vector<uint8_t> BuildWdsSetLteAttachPdnListReq(uint16_t txn_id,
 
 inline std::vector<uint8_t> BuildWdsStartNetworkReq(uint16_t txn_id, const std::string& apn, uint8_t ip_family = 4,
                                                     uint8_t auth_pref = 0, const std::string& username = {},
-                                                    const std::string& password = {}) {
+                                                    const std::string& password = {},
+                                                    uint8_t profile_index = 0, uint8_t call_type = 0) {
     MessageBuilder b(kFlagRequest, txn_id, msg::kWdsStartNetworkInterface);
     if (!apn.empty()) b.AddString(0x14, apn, false);
     if (auth_pref != 0 || !username.empty() || !password.empty()) {
@@ -1073,6 +1074,8 @@ inline std::vector<uint8_t> BuildWdsStartNetworkReq(uint16_t txn_id, const std::
         if (!password.empty()) b.AddString(0x18, password, false);
     }
     b.AddU8(0x19, ip_family);
+    if (profile_index != 0) b.AddU8(0x31, profile_index);  // 3GPP profile index (SM7325 libdsi_netctrl)
+    if (call_type != 0) b.AddU8(0x35, call_type);          // 1 = EMBEDDED (SM7325 libqdi)
     return b.Finish();
 }
 
