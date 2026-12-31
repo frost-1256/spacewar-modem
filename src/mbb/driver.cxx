@@ -40,6 +40,9 @@ using namespace epi::modem::mbb;
 constexpr size_t kInFragQueueDepth = 16u;
 constexpr size_t kOutFragQueueDepth = 16u;
 constexpr size_t kFragSlotBytes = mbim_map::kMaxControlTransfer;
+constexpr ULONG  kPollIntervalActiveMs = 3000u;
+constexpr ULONG  kPollIntervalIdleMs   = 15000u;
+constexpr ULONG  kPollBackoffThreshold = 5u;
 
 struct FRAG_SLOT {
     uint32_t Length;
@@ -64,9 +67,12 @@ struct DEVICE_CONTEXT {
     WDFWORKITEM WorkItem;
     WDFTIMER PollTimer;
     BOOLEAN Stopping;
+    BOOLEAN HwPrepared;
+    BOOLEAN InD0;
     BOOLEAN DrainActive;
     BOOLEAN PollPending;
     BOOLEAN WmsPending;
+    ULONG   IdlePollStreak;
 
     // NonPagedPool-allocated engine + fragment queues (keeps DEVICE_CONTEXT tiny).
     MBB_RUNTIME* Rt;
@@ -376,7 +382,7 @@ static VOID EvtPollTimer(_In_ WDFTIMER timer) {
     if (!ctx || !ctx->Rt) return;
 
     WdfSpinLockAcquire(ctx->QueueLock);
-    if (!ctx->Stopping && ctx->Rt->Engine.IsOpened()) {
+    if (!ctx->Stopping && ctx->HwPrepared && ctx->InD0 && ctx->Rt->Engine.IsOpened()) {
         ctx->PollPending = TRUE;
         if (!ctx->DrainActive) {
             WdfWorkItemEnqueue(ctx->WorkItem);
@@ -452,7 +458,8 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
         }
 
         if (doPoll) {
-            if (ctx->Rt->Engine.PollUnsolicitedUpdates()) {
+            const bool changed = ctx->Rt->Engine.PollUnsolicitedUpdates();
+            if (changed) {
                 DrainPendingIndications(ctx);
                 const mbim_map::EngineDiag& d = ctx->Rt->Engine.Diagnostics();
                 WriteDiagDword(L"RegState", d.reg_state);
@@ -460,6 +467,22 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
                 WriteDiagDword(L"HomePlmnOk", d.home_plmn_ok);
                 WriteDiagDword(L"IndQueued", d.ind_queued);
             }
+            // Re-arm one-shot PollTimer under QueueLock so EvtDeviceD0Exit can never race with start.
+            // Backs off 3s -> 15s when steady-state idle in D0; MT SMS remains push-driven via kPortWms.
+            WdfSpinLockAcquire(ctx->QueueLock);
+            if (changed) {
+                ctx->IdlePollStreak = 0u;
+            } else if (ctx->IdlePollStreak < kPollBackoffThreshold) {
+                ++ctx->IdlePollStreak;
+            }
+            const ULONG nextMs = (ctx->IdlePollStreak >= kPollBackoffThreshold)
+                                     ? kPollIntervalIdleMs
+                                     : kPollIntervalActiveMs;
+            if (!ctx->Stopping && ctx->HwPrepared && ctx->InD0 &&
+                ctx->Rt->Engine.IsOpened() && ctx->PollTimer) {
+                (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
+            }
+            WdfSpinLockRelease(ctx->QueueLock);
             continue;
         }
 
@@ -505,6 +528,18 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
                 // Emit any unsolicited MBIM_INDICATE_STATUS frames queued by the transition
                 // (e.g., RADIO_STATE / SUBSCRIBER_READY_STATUS / REGISTER_STATE after Radio On).
                 DrainPendingIndications(ctx);
+
+                // Reset adaptive poll backoff on MBIM commands (and start/stop polling on OPEN/CLOSE).
+                WdfSpinLockAcquire(ctx->QueueLock);
+                ctx->IdlePollStreak = 0u;
+                if (ctx->PollTimer) {
+                    if (!ctx->Stopping && ctx->HwPrepared && ctx->InD0 && ctx->Rt->Engine.IsOpened()) {
+                        (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(kPollIntervalActiveMs));
+                    } else if (!ctx->Rt->Engine.IsOpened()) {
+                        (void)WdfTimerStop(ctx->PollTimer, FALSE);
+                    }
+                }
+                WdfSpinLockRelease(ctx->QueueLock);
 
                 const mbim_map::EngineDiag& d = ctx->Rt->Engine.Diagnostics();
                 WriteDiagDword(L"ReadyState", d.ready_state);
@@ -762,17 +797,15 @@ static NTSTATUS EvtDevicePrepareHardware(_In_ WDFDEVICE device,
     DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
     WdfSpinLockAcquire(ctx->QueueLock);
     ctx->Stopping = FALSE;
+    ctx->HwPrepared = TRUE;
     ctx->DrainActive = FALSE;
     ctx->PollPending = FALSE;
     ctx->WmsPending = FALSE;
+    ctx->IdlePollStreak = 0u;
     WdfSpinLockRelease(ctx->QueueLock);
 
     if (ctx->Rt) {
         ctx->Rt->Ipcr.SetWmsIndicationCallback(OnWmsIndicationReady, ctx);
-    }
-
-    if (ctx->PollTimer) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(3000));
     }
 
     MBB_DEVICE_MBIM_PARAMETERS mbimParams{};
@@ -796,6 +829,41 @@ static NTSTATUS EvtDevicePrepareHardware(_In_ WDFDEVICE device,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE device,
+                                 _In_ WDF_POWER_DEVICE_STATE previousState) {
+    UNREFERENCED_PARAMETER(previousState);
+    DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
+    if (!ctx) return STATUS_SUCCESS;
+
+    WdfSpinLockAcquire(ctx->QueueLock);
+    ctx->InD0 = TRUE;
+    ctx->IdlePollStreak = 0u;
+    if (ctx->HwPrepared && !ctx->Stopping && ctx->Rt && ctx->Rt->Engine.IsOpened() && ctx->PollTimer) {
+        (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(kPollIntervalActiveMs));
+    }
+    WdfSpinLockRelease(ctx->QueueLock);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE device,
+                                _In_ WDF_POWER_DEVICE_STATE targetState) {
+    UNREFERENCED_PARAMETER(targetState);
+    DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
+    if (!ctx) return STATUS_SUCCESS;
+
+    // Clear InD0 before stopping PollTimer so EvtMbimWorkItem cannot re-arm after stop.
+    WdfSpinLockAcquire(ctx->QueueLock);
+    ctx->InD0 = FALSE;
+    ctx->PollPending = FALSE;
+    WdfSpinLockRelease(ctx->QueueLock);
+
+    // EvtDeviceD0Exit runs at PASSIVE_LEVEL, so Wait=TRUE safely drains any in-flight callback.
+    if (ctx->PollTimer) {
+        (void)WdfTimerStop(ctx->PollTimer, TRUE);
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE device,
                                          _In_ WDFCMRESLIST resourcesTranslated) {
     UNREFERENCED_PARAMETER(resourcesTranslated);
@@ -803,8 +871,11 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE device,
     DEVICE_CONTEXT* ctx = GetDeviceCtx(device);
     WdfSpinLockAcquire(ctx->QueueLock);
     ctx->Stopping = TRUE;
+    ctx->HwPrepared = FALSE;
+    ctx->InD0 = FALSE;
     ctx->PollPending = FALSE;
     ctx->WmsPending = FALSE;
+    ctx->IdlePollStreak = 0u;
     ctx->InHead = ctx->InTail = ctx->InCount = 0u;
     ctx->OutHead = ctx->OutTail = ctx->OutCount = 0u;
     WdfSpinLockRelease(ctx->QueueLock);
@@ -847,6 +918,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER driver, _Inout_ PWDFDEVICE_INI
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
     pnp.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
+    pnp.EvtDeviceD0Entry         = EvtDeviceD0Entry;
+    pnp.EvtDeviceD0Exit          = EvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES devAttr{};
@@ -892,7 +965,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER driver, _Inout_ PWDFDEVICE_INI
     if (!NT_SUCCESS(st)) return st;
 
     WDF_TIMER_CONFIG tmrCfg{};
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tmrCfg, EvtPollTimer, 3000u);
+    WDF_TIMER_CONFIG_INIT(&tmrCfg, EvtPollTimer);
     WDF_OBJECT_ATTRIBUTES tmrAttr{};
     WDF_OBJECT_ATTRIBUTES_INIT(&tmrAttr);
     tmrAttr.ParentObject = device;

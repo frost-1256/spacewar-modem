@@ -7,7 +7,7 @@ Signature   = "$Windows NT$"
 Class       = Net
 ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/31/2026,1.0.0.27
+DriverVer   = 12/31/2026,1.0.0.28
 CatalogFile = epimbb.cat
 PnpLockdown = 1
 

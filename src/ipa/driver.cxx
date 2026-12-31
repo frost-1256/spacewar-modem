@@ -528,6 +528,25 @@ static void StopDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
         uint32_t smpFlags = ReadFlags(ctx);
         ctx->Smp2pClient.WriteClockState(true, false, smpFlags);
         SetFlag(ctx, smpFlags);
+
+        // Release the PoFx/MMUI power vote once GSI channels are stopped and MPSS has been
+        // notified clock_enabled=false. Only released when wasActive so an independent manual
+        // POWER_VOTE(1) or LOAD_FW session is not dropped unexpectedly.
+        // Note: Active data-path idle collapse (PoFxIdleComponent / /ipa/pc=1 while
+        // DATA_PATH_ACTIVE=1) is intentionally NOT enabled here — binary inspection of
+        // qcipa7325.sys (0x1400185D4..0x140018848) confirms endpoints 0x10/0x09 and GSI
+        // channel/IRQ handlers must be suspended before PoFxIdleComponent + MMUI(FALSE).
+        if (ctx->PoFx.IsActive()) {
+            uint32_t pwrFlags = ReadFlags(ctx);
+            (void)ctx->PoFx.SetPowerVote(false, 0U, ctx->PepResourcesPath, pwrFlags);
+            if (!ctx->PoFx.IsActive()) {
+                ctx->IpaHwTouched = FALSE;
+                ClearFlag(ctx, EPIIPA_FLAG_POFX_ACTIVE);
+            }
+            if ((pwrFlags & EPIIPA_FLAG_MMUI_STATE_ON) == 0U) {
+                ClearFlag(ctx, EPIIPA_FLAG_MMUI_STATE_ON);
+            }
+        }
     }
 }
 
@@ -1031,9 +1050,13 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->PoFx.IsActive()) {
         uint32_t f = ReadFlags(ctx);
         (void)ctx->PoFx.SetPowerVote(false, 0U, ctx->PepResourcesPath, f);
-        // Sync PoFx active bit cleanly (SetPowerVote clears EPIIPA_FLAG_POFX_ACTIVE / MMUI_STATE_ON on disable).
+        // Sync PoFx/MMUI active bits and prevent unclocked IpaRead32() in GET_DIAG/ISR while in Dx.
         if (!ctx->PoFx.IsActive()) {
-            ClearFlag(ctx, EPIIPA_FLAG_POFX_ACTIVE | EPIIPA_FLAG_MMUI_STATE_ON);
+            ctx->IpaHwTouched = FALSE;
+            ClearFlag(ctx, EPIIPA_FLAG_POFX_ACTIVE);
+        }
+        if ((f & EPIIPA_FLAG_MMUI_STATE_ON) == 0U) {
+            ClearFlag(ctx, EPIIPA_FLAG_MMUI_STATE_ON);
         }
     }
     ClearFlag(ctx, EPIIPA_FLAG_IN_D0);

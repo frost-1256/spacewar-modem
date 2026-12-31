@@ -472,8 +472,11 @@ public:
         if (m_dlCb != nullptr) {
             diag.flags |= EPIIPA_FLAG_MBB_IFACE_BOUND;
         }
-        const bool canReadHw = (m_gsiBase != nullptr) &&
-                               (m_hwTouched || (diag.flags & EPIIPA_FLAG_MMIO_READ_PERFORMED) != 0U);
+        const bool canReadHw =
+            (m_gsiBase != nullptr) &&
+            (m_hwTouched ||
+             ((diag.flags & (EPIIPA_FLAG_MMIO_READ_PERFORMED | EPIIPA_FLAG_POFX_ACTIVE)) ==
+              (EPIIPA_FLAG_MMIO_READ_PERFORMED | EPIIPA_FLAG_POFX_ACTIVE)));
         for (uint32_t i = 0; i < EPIIPA_GSI_TRACK_CHANS; ++i) {
             EPIIPA_GSI_CH_INFO& out = diag.channels[i];
             out.ipaEp     = kSpacewarPipes[i].ipa_ep;

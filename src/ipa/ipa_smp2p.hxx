@@ -462,13 +462,12 @@ private:
                 kinds[count++] = WaitIn;
             }
 
-            LARGE_INTEGER timeout{};
-            timeout.QuadPart = -5000000LL;  // 500 ms periodic stop check
+            // Block indefinitely on {m_stopEvent, outEv, inEv} so an idle watcher causes
+            // zero periodic timer wakes and zero CPU usage (0 ms Modern Standby penalty).
+            // qcglink7325.sys initializes SMP2P events as SynchronizationEvent (auto-reset,
+            // 0x14000d748..0x14000d760), and StopWatcher() signals m_stopEvent (objs[0]).
             const NTSTATUS ws = KeWaitForMultipleObjects(count, objs, WaitAny, Executive,
-                                                         KernelMode, FALSE, &timeout, nullptr);
-            if (ws == STATUS_TIMEOUT) {
-                continue;
-            }
+                                                         KernelMode, FALSE, nullptr, nullptr);
             if (ws < STATUS_WAIT_0 || ws >= static_cast<NTSTATUS>(STATUS_WAIT_0 + count)) {
                 break;
             }
