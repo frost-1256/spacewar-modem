@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/qmi_ims.hxx"
 #include "../common/qmi_services.hxx"
 #include "../common/qmi_wire.hxx"
 #include "../transport/ipcr_win.hxx"
@@ -43,6 +44,28 @@ struct CliOptions {
     uint32_t hold_sec = 0;
     bool stop_after = false;
     uint32_t sub_id = 0;  // 0=Primary/SIM1, 1=Secondary/SIM2
+    // Stage 3A/3B options
+    bool has_volte = false;
+    uint8_t volte_val = 1;
+    bool has_vt = false;
+    uint8_t vt_val = 0;
+    bool has_data = false;
+    uint8_t data_val = 0;
+    bool has_wfc = false;
+    uint8_t wfc_val = 0;
+    bool has_ims_en = false;
+    uint8_t ims_en_val = 1;
+    bool has_sms_en = false;
+    uint8_t sms_en_val = 1;
+    bool has_sms_tlv = false;
+    uint8_t sms_tlv = 0;
+    std::string dial_number;
+    uint8_t dial_call_type = qmi::ims::voice::kCallTypeVoip;
+    bool has_dial_call_type = false;
+    uint8_t call_id = 0;
+    std::string dtmf_digits;
+    std::string hex_pdu;
+    bool sms_on_ims = false;
 };
 
 void PrintUsage() {
@@ -59,8 +82,15 @@ void PrintUsage() {
         "  ims            Query IMSA (IMS registration & VoLTE/SMSoIP/VT service status)\n"
         "  wms            Query WMS (ready, SMSC, store size UIM/NV, routes, list msgs, 0x4C sub bind)\n"
         "  5g             Query NAS 5G (sys_sel_pref 0x34, sys_info 0x4D, EN-DC 0xE8, signal 0x4F)\n"
-        "  imss           Query IMSS (0x90 service enable config, 0x20/0x22/0x34) & IMSA (0x20/0x21)\n"
+        "  imss           Query IMSS (0x98 bind, 0x90 config, 0x20/0x22/0x34) & IMSA (0x33 bind, 0x20/0x21)\n"
+        "  imss-enable    Set IMSS service enable config (0x8F): [--volte 0|1] [--vt 0|1] [--data 0|1]\n"
+        "                 [--wfc 0|1] [--ims 0|1] [--sms 0|1 --sms-tlv <0xNN>] [--sub 0|1]\n"
         "  voice          Query VOICE (0x44 sub bind, 0x2F get_all_call_info)\n"
+        "  voice-dial     Dial call: voice-dial <number> [--cs|--volte] [--sub 0|1]\n"
+        "  voice-answer   Answer call: voice-answer <call_id> [--cs|--volte] [--sub 0|1]\n"
+        "  voice-end      End call: voice-end <call_id> [--sub 0|1]\n"
+        "  voice-dtmf     Send burst DTMF: voice-dtmf <call_id> <digits> [--sub 0|1]\n"
+        "  wms-send-pdu   Send raw GW_PP SMS PDU (WMS 0x20): wms-send-pdu <hex_pdu> [--ims] [--sub 0|1]\n"
         "  all            Run all read-only probes sequentially\n"
         "  scan-all       Brute-scan QMI service IDs 0x0001..0x0060 & 0x0300..0x0310 (ver 0..2)\n"
         "  ssctl-restart  Send QMI_SSCTL_RESTART_REQ (0x0020) to MPSS (node=0) for clean SSR\n"
@@ -416,13 +446,48 @@ void RunPdc(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt
         std::printf("\n");
     };
 
+    auto printConfigInfo = [&](uint32_t cfg_type, const std::vector<uint8_t>& cfg_id, uint32_t token,
+                               const char* indent) {
+        if (cfg_id.empty()) return;
+        std::vector<uint8_t> resp_buf, ind_buf;
+        auto req = qmi::ims::BuildPdcGetConfigInfoReq(cli.NextTxnId(), cfg_type, cfg_id, token);
+        if (req.empty()) return;
+        const auto st = cli.TransactWithIndication(svc.addr, qmi::ByteSpan(req), resp_buf,
+                                                   qmi::msg::kPdcGetConfigInfo, ind_buf, opt.timeout_ms);
+        if (st != ipcr::TransportStatus::Ok || ind_buf.empty()) {
+            std::printf("%sinfo: status=%u ind=%zuB\n", indent, static_cast<unsigned>(st), ind_buf.size());
+            return;
+        }
+        qmi::MessageView imv;
+        qmi::ResultCode rc{};
+        qmi::ims::PdcConfigInfoInd info{};
+        if (qmi::ParseMessage(qmi::ByteSpan(ind_buf), imv) &&
+            qmi::ims::ParsePdcGetConfigInfoInd(imv, rc, info)) {
+            if (rc.Ok()) {
+                std::printf("%sdesc='%s'", indent, info.config_desc.c_str());
+                if (info.has_config_version) std::printf(" ver=0x%08X", info.config_version);
+                if (info.has_base_version) std::printf(" base=0x%08X", info.base_version);
+                if (info.has_config_size) std::printf(" size=%u", info.config_size);
+                if (info.has_storage) std::printf(" storage=%u", info.storage);
+                if (!info.path_ascii.empty()) std::printf(" path='%s'", info.path_ascii.c_str());
+                if (!info.extra_desc.empty()) std::printf(" extra='%s'", info.extra_desc.c_str());
+                std::printf("\n");
+            } else {
+                std::printf("%sinfo err: rc=%u err=%s (0x%04X)\n", indent, rc.result, qmi::ErrorName(rc.error),
+                            rc.error);
+            }
+            if (opt.verbose) DumpTlvs(imv, "      ");
+        }
+    };
+
     const uint32_t types[2] = {qmi::kPdcConfigTypePlatform, qmi::kPdcConfigTypeSoftware};
     const char* names[2] = {"HW (mcfg_hw)", "SW (mcfg_sw)"};
+    uint32_t next_tok = 1;
     for (int i = 0; i < 2; ++i) {
         std::vector<uint8_t> resp_buf, ind_buf;
         auto sel_req = qmi::BuildPdcGetSelectedConfigReq(cli.NextTxnId(), types[i], opt.sub_id);
-        auto st = cli.TransactWithIndication(svc.addr, qmi::ByteSpan(sel_req), resp_buf, qmi::msg::kPdcGetSelectedConfig,
-                                             ind_buf, opt.timeout_ms);
+        const auto st = cli.TransactWithIndication(svc.addr, qmi::ByteSpan(sel_req), resp_buf,
+                                                   qmi::msg::kPdcGetSelectedConfig, ind_buf, opt.timeout_ms);
         printRespStatus(names[i], st, resp_buf, ind_buf);
         if (st == ipcr::TransportStatus::Ok && !ind_buf.empty()) {
             qmi::MessageView imv;
@@ -434,6 +499,10 @@ void RunPdc(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt
                         std::printf("  Selected %s: active=%s pending=%s\n", names[i],
                                     sel.active_id.empty() ? "<none>" : HexBytes(sel.active_id).c_str(),
                                     sel.pending_id.empty() ? "<none>" : HexBytes(sel.pending_id).c_str());
+                        if (!sel.active_id.empty()) printConfigInfo(types[i], sel.active_id, next_tok++, "    active: ");
+                        if (!sel.pending_id.empty()) {
+                            printConfigInfo(types[i], sel.pending_id, next_tok++, "    pending: ");
+                        }
                     } else {
                         std::printf("  Selected %s ind err: rc=%u err=%s (0x%04X)\n", names[i], rc.result,
                                     qmi::ErrorName(rc.error), rc.error);
@@ -445,37 +514,41 @@ void RunPdc(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt
                 if (opt.verbose) DumpTlvs(imv, "    ");
             }
         }
+    }
 
-        auto list_req = qmi::BuildPdcListConfigsReq(cli.NextTxnId(), types[i], static_cast<uint32_t>(i + 1), 25);
-        resp_buf.clear();
-        ind_buf.clear();
-        st = cli.TransactWithIndication(svc.addr, qmi::ByteSpan(list_req), resp_buf, qmi::msg::kPdcListConfigs, ind_buf,
-                                        opt.timeout_ms);
-        printRespStatus(names[i], st, resp_buf, ind_buf);
-        if (st == ipcr::TransportStatus::Ok && !ind_buf.empty()) {
-            qmi::MessageView imv;
-            qmi::ResultCode rc{};
-            qmi::PdcListConfigsInd list{};
-            if (qmi::ParseMessage(qmi::ByteSpan(ind_buf), imv)) {
-                if (qmi::ParsePdcListConfigsInd(imv, rc, list)) {
-                    if (rc.Ok()) {
-                        std::printf("  Listed %s (%zu configs%s):\n", names[i], list.configs.size(),
-                                    list.more_available ? ", more available" : "");
-                        for (size_t c = 0; c < list.configs.size(); ++c) {
-                            std::printf("    [%zu] type=%u id=%s\n", c, list.configs[c].config_type,
-                                        HexBytes(list.configs[c].config_id).c_str());
-                        }
-                    } else {
-                        std::printf("  Listed %s ind err: rc=%u err=%s (0x%04X)\n", names[i], rc.result,
-                                    qmi::ErrorName(rc.error), rc.error);
-                    }
-                } else {
-                    std::printf("  Listed %s ind raw TLVs:\n", names[i]);
-                    DumpTlvs(imv, "    ");
-                }
-                if (opt.verbose) DumpTlvs(imv, "    ");
-            }
+    // Verified SM7325 PDC_LIST_CONFIGS (0x24): OPT 0x10 u32 ind_token, OPT 0x11 u32 list_length,
+    // OPT 0x12 u8 multi_support=1 (returns both HW and SW entries tagged with config_type).
+    std::vector<qmi::PdcConfigEntry> all_configs;
+    for (int page = 0; page < 8; ++page) {
+        std::vector<uint8_t> resp_buf, ind_buf;
+        auto list_req = qmi::BuildPdcListConfigsReq(cli.NextTxnId(), next_tok++, 25, 1);
+        const auto st = cli.TransactWithIndication(svc.addr, qmi::ByteSpan(list_req), resp_buf,
+                                                   qmi::msg::kPdcListConfigs, ind_buf, opt.timeout_ms);
+        printRespStatus("LIST_CONFIGS", st, resp_buf, ind_buf);
+        if (st != ipcr::TransportStatus::Ok || ind_buf.empty()) break;
+        qmi::MessageView imv;
+        qmi::ResultCode rc{};
+        qmi::PdcListConfigsInd list{};
+        if (!qmi::ParseMessage(qmi::ByteSpan(ind_buf), imv)) break;
+        if (!qmi::ParsePdcListConfigsInd(imv, rc, list)) {
+            std::printf("  Listed raw TLVs:\n");
+            DumpTlvs(imv, "    ");
+            break;
         }
+        if (opt.verbose) DumpTlvs(imv, "    ");
+        if (!rc.Ok()) {
+            std::printf("  Listed ind err: rc=%u err=%s (0x%04X)\n", rc.result, qmi::ErrorName(rc.error), rc.error);
+            break;
+        }
+        for (auto& e : list.configs) all_configs.push_back(std::move(e));
+        if (!list.more_available || list.configs.empty()) break;
+    }
+
+    std::printf("  Available Configs (%zu):\n", all_configs.size());
+    for (size_t c = 0; c < all_configs.size(); ++c) {
+        std::printf("    [%zu] %s(%u) id=%s\n", c, qmi::ims::PdcConfigTypeName(all_configs[c].config_type),
+                    all_configs[c].config_type, HexBytes(all_configs[c].config_id).c_str());
+        printConfigInfo(all_configs[c].config_type, all_configs[c].config_id, next_tok++, "        ");
     }
 }
 
@@ -699,8 +772,45 @@ void Run5g(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt)
     }
 }
 
+void PrintVoiceCalls(const std::vector<qmi::ims::voice::CallInfo>& calls) {
+    if (calls.empty()) {
+        std::printf("    <no active calls>\n");
+        return;
+    }
+    for (const auto& c : calls) {
+        std::printf("    call_id=%u state=%s(%u) type=%s(%u) dir=%s(%u) mode=%s(%u) mpty=%u num='%s'\n",
+                    c.call_id, qmi::ims::voice::CallStateName(c.call_state), c.call_state,
+                    qmi::ims::voice::CallTypeName(c.call_type), c.call_type,
+                    qmi::ims::voice::CallDirectionName(c.direction), c.direction,
+                    qmi::ims::voice::CallModeName(c.mode), c.mode, c.is_mpty, c.remote_number.c_str());
+    }
+}
+
+void PrintImsaSrvStatus(const qmi::ImsaSrvStatus& srv) {
+    if (srv.voip_valid) {
+        std::printf("    VoIP=%s", qmi::ImsaServiceStateName(srv.voip_status));
+        if (srv.voip_rat_valid) std::printf(" rat=%s(%u)", qmi::ims::ImsaRatName(srv.voip_rat), srv.voip_rat);
+        std::printf("\n");
+    }
+    if (srv.sms_valid) {
+        std::printf("    SMSoIP=%s", qmi::ImsaServiceStateName(srv.sms_status));
+        if (srv.sms_rat_valid) std::printf(" rat=%s(%u)", qmi::ims::ImsaRatName(srv.sms_rat), srv.sms_rat);
+        std::printf("\n");
+    }
+    if (srv.vt_valid) {
+        std::printf("    VT=%s", qmi::ImsaServiceStateName(srv.vt_status));
+        if (srv.vt_rat_valid) std::printf(" rat=%s(%u)", qmi::ims::ImsaRatName(srv.vt_rat), srv.vt_rat);
+        std::printf("\n");
+    }
+    if (srv.ut_valid) {
+        std::printf("    UT/XCAP=%s", qmi::ImsaServiceStateName(srv.ut_status));
+        if (srv.ut_rat_valid) std::printf(" rat=%s(%u)", qmi::ims::ImsaRatName(srv.ut_rat), srv.ut_rat);
+        std::printf("\n");
+    }
+}
+
 void RunImss(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
-    std::printf("=== IMSS (0x0012) & IMSA (0x0021) Diagnostics ===\n");
+    std::printf("=== IMSS (0x0012) & IMSA (0x0021) Diagnostics (sub=%u) ===\n", opt.sub_id);
     qmi::MessageView mv;
     std::vector<uint8_t> raw;
     qmi::ResultCode rc{};
@@ -710,11 +820,46 @@ void RunImss(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& op
         std::printf("  IMSS (0x0012) not found.\n");
     } else {
         std::printf("  IMSS @ node=%u port=%u\n", imss.addr.node, imss.addr.port);
+        auto breq = qmi::ims::BuildImssBindSubscriptionReq(cli.NextTxnId(), opt.sub_id);
+        if (DoQmi(cli, imss.addr, breq, mv, raw, opt) && qmi::ParseResultCode(mv, rc)) {
+            std::printf("  IMSS_BIND_SUBSCRIPTION(0x98, sub=%u): rc=%u err=%s (0x%04X)\n",
+                        opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+            if (opt.verbose) DumpTlvs(mv);
+        }
+
+        if (DoQmi(cli, imss.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kImssGetServiceEnableConfig),
+                  mv, raw, opt) &&
+            qmi::ParseResultCode(mv, rc)) {
+            std::printf("  IMSS_GET_SERVICE_ENABLE_CONFIG(0x90): rc=%u err=%s (0x%04X) tlvs=%zu\n",
+                        rc.result, qmi::ErrorName(rc.error), rc.error, mv.tlvs.size());
+            qmi::ims::ImssServiceEnableConfig cfg{};
+            if (qmi::ims::ParseImssGetServiceEnableConfigResp(mv, rc, cfg) && rc.Ok()) {
+                if (cfg.has_settings_resp) std::printf("    settings_resp(0x10)=%u\n", cfg.settings_resp);
+                if (cfg.has_volte_enabled) std::printf("    volte_enabled(0x11)=%u\n", cfg.volte_enabled);
+                if (cfg.has_vt_calling_enabled) std::printf("    vt_calling_enabled(0x12)=%u\n", cfg.vt_calling_enabled);
+                if (cfg.has_mobile_data_enabled) {
+                    std::printf("    mobile_data_enabled(0x13)=%u\n", cfg.mobile_data_enabled);
+                }
+                if (cfg.has_service_mask_by_network_enabled) {
+                    std::printf("    service_mask(0x14)=0x%016llX\n",
+                                static_cast<unsigned long long>(cfg.service_mask_by_network_enabled));
+                }
+                if (cfg.has_wifi_calling_enabled) {
+                    std::printf("    wifi_calling_enabled(0x15)=%u\n", cfg.wifi_calling_enabled);
+                }
+                if (cfg.has_wifi_call_preference) {
+                    std::printf("    wifi_call_preference(0x16)=%u\n", cfg.wifi_call_preference);
+                }
+                if (cfg.has_wifi_call_roaming) std::printf("    wifi_call_roaming(0x17)=%u\n", cfg.wifi_call_roaming);
+                if (cfg.has_ims_service_status) std::printf("    ims_service_status(0x19)=%u\n", cfg.ims_service_status);
+            }
+            DumpTlvs(mv);
+        }
+
         const struct {
             uint16_t id;
             const char* name;
         } queries[] = {
-            {qmi::msg::kImssGetServiceEnableConfig, "IMSS_GET_SERVICE_ENABLE_CONFIG"},
             {0x0020, "IMSS_0x20"},
             {0x0022, "IMSS_0x22"},
             {0x0034, "IMSS_0x34"},
@@ -734,6 +879,11 @@ void RunImss(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& op
         std::printf("  IMSA (0x0021) not found.\n");
     } else {
         std::printf("  IMSA @ node=%u port=%u\n", imsa.addr.node, imsa.addr.port);
+        auto breq = qmi::ims::BuildImsaBindSubscriptionReq(cli.NextTxnId(), opt.sub_id);
+        if (DoQmi(cli, imsa.addr, breq, mv, raw, opt) && qmi::ParseResultCode(mv, rc)) {
+            std::printf("  IMSA_BIND_SUBSCRIPTION(0x33, sub=%u): rc=%u err=%s (0x%04X)\n",
+                        opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+        }
         if (DoQmi(cli, imsa.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kImsaGetRegStatus), mv, raw, opt) &&
             qmi::ParseResultCode(mv, rc)) {
             qmi::ImsaRegStatus reg{};
@@ -754,45 +904,236 @@ void RunImss(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& op
             std::printf("  IMSA_GET_SRV_STATUS(0x21): rc=%u err=%s (0x%04X)\n",
                         rc.result, qmi::ErrorName(rc.error), rc.error);
             if (qmi::ParseImsaSrvStatusResp(mv, rc, srv) && rc.Ok()) {
-                if (srv.voip_valid) std::printf("    VoIP=%s\n", qmi::ImsaServiceStateName(srv.voip_status));
-                if (srv.sms_valid) std::printf("    SMSoIP=%s\n", qmi::ImsaServiceStateName(srv.sms_status));
-                if (srv.vt_valid) std::printf("    VT=%s\n", qmi::ImsaServiceStateName(srv.vt_status));
+                PrintImsaSrvStatus(srv);
             }
             DumpTlvs(mv);
         }
     }
 }
 
-void RunVoice(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
-    std::printf("=== VOICE Diagnostics (0x0009) ===\n");
-    ipcr::RouterService svc{};
+bool RunImssEnable(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== IMSS_SET_IMS_SERVICE_ENABLE_CONFIG (0x008F, sub=%u) ===\n", opt.sub_id);
+    ipcr::RouterService imss{};
+    if (!FindServiceMpss(port, qmi::svc::kImss, 1, imss)) {
+        std::printf("  IMSS (0x0012) not found.\n");
+        return false;
+    }
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (DoQmi(cli, imss.addr, qmi::ims::BuildImssBindSubscriptionReq(cli.NextTxnId(), opt.sub_id), mv, raw, opt) &&
+        qmi::ParseResultCode(mv, rc)) {
+        std::printf("  IMSS_BIND_SUBSCRIPTION(0x98, sub=%u): rc=%u err=%s (0x%04X)\n",
+                    opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+    }
+
+    qmi::ims::ImssServiceEnableConfig cfg{};
+    cfg.has_volte_enabled = opt.has_volte;
+    cfg.volte_enabled = opt.volte_val;
+    cfg.has_vt_calling_enabled = opt.has_vt;
+    cfg.vt_calling_enabled = opt.vt_val;
+    cfg.has_mobile_data_enabled = opt.has_data;
+    cfg.mobile_data_enabled = opt.data_val;
+    cfg.has_wifi_calling_enabled = opt.has_wfc;
+    cfg.wifi_calling_enabled = opt.wfc_val;
+    cfg.has_ims_service_status = opt.has_ims_en;
+    cfg.ims_service_status = opt.ims_en_val;
+    if (opt.has_sms_en) {
+        if (opt.has_sms_tlv) {
+            cfg.extra_u8_tlvs.push_back({opt.sms_tlv, opt.sms_en_val});
+        } else {
+            std::printf("  [warn] --sms ignored: exact sms_enabled TLV slot in IMSS 0x8F is not statically confirmed; pass --sms-tlv <0xNN> to override.\n");
+        }
+    }
+
+    auto req = qmi::ims::BuildImssSetServiceEnableConfigReq(cli.NextTxnId(), cfg);
+    if (!DoQmi(cli, imss.addr, req, mv, raw, opt)) return false;
+    uint8_t settings_resp = 0;
+    bool has_sr = false;
+    if (!qmi::ims::ParseImssSetServiceEnableConfigResp(mv, rc, settings_resp, has_sr)) {
+        std::printf("  Failed to parse IMSS 0x8F response.\n");
+        return false;
+    }
+    std::printf("  IMSS_SET_SERVICE_ENABLE_CONFIG(0x8F): rc=%u err=%s (0x%04X)",
+                rc.result, qmi::ErrorName(rc.error), rc.error);
+    if (has_sr) std::printf(" settings_resp=%u", settings_resp);
+    std::printf("\n");
+    DumpTlvs(mv);
+    return rc.Ok();
+}
+
+bool FindAndBindVoice(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt,
+                      ipcr::RouterService& svc) {
     if (!FindServiceMpss(port, qmi::svc::kVoice, 2, svc) &&
         !FindServiceMpss(port, qmi::svc::kVoice, 1, svc)) {
         std::printf("  VOICE (0x0009) not found.\n");
-        return;
+        return false;
     }
     std::printf("  VOICE @ node=%u port=%u (inst=0x%08X)\n", svc.addr.node, svc.addr.port, svc.instance);
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    auto req = qmi::ims::voice::BuildBindSubscriptionReq(cli.NextTxnId(), static_cast<uint8_t>(opt.sub_id));
+    if (DoQmi(cli, svc.addr, req, mv, raw, opt) && qmi::ParseResultCode(mv, rc)) {
+        std::printf("  VOICE_BIND_SUBSCRIPTION(0x44, sub=%u): rc=%u err=%s (0x%04X)\n",
+                    opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+    }
+    return true;
+}
+
+void RunVoice(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== VOICE Diagnostics (0x0009) ===\n");
+    ipcr::RouterService svc{};
+    if (!FindAndBindVoice(port, cli, opt, svc)) return;
 
     qmi::MessageView mv;
     std::vector<uint8_t> raw;
     qmi::ResultCode rc{};
-
-    {
-        auto req = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kVoiceBindSubscription)
-                       .AddU8(0x01, static_cast<uint8_t>(opt.sub_id))
-                       .Finish();
-        if (DoQmi(cli, svc.addr, req, mv, raw, opt) && qmi::ParseResultCode(mv, rc)) {
-            std::printf("  VOICE_BIND_SUBSCRIPTION(0x44, sub=%u): rc=%u err=%s (0x%04X)\n",
-                        opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
-        }
-    }
-
     if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kVoiceGetAllCallInfo), mv, raw, opt) &&
         qmi::ParseResultCode(mv, rc)) {
         std::printf("  VOICE_GET_ALL_CALL_INFO(0x2F): rc=%u err=%s (0x%04X) tlvs=%zu\n",
                     rc.result, qmi::ErrorName(rc.error), rc.error, mv.tlvs.size());
+        std::vector<qmi::ims::voice::CallInfo> calls;
+        if (qmi::ims::voice::ParseGetAllCallInfoResp(mv, rc, calls) && rc.Ok()) {
+            PrintVoiceCalls(calls);
+        }
         DumpTlvs(mv);
     }
+}
+
+bool RunVoiceDial(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== VOICE_DIAL_CALL (0x0020) -> '%s' type=%s(0x%02X) ===\n",
+                opt.dial_number.c_str(), qmi::ims::voice::CallTypeName(opt.dial_call_type), opt.dial_call_type);
+    ipcr::RouterService svc{};
+    if (!FindAndBindVoice(port, cli, opt, svc)) return false;
+    auto req = qmi::ims::voice::BuildDialCallReq(cli.NextTxnId(), opt.dial_number, opt.dial_call_type);
+    if (req.empty()) {
+        std::printf("  [!] Invalid number.\n");
+        return false;
+    }
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (!DoQmi(cli, svc.addr, req, mv, raw, opt)) return false;
+    uint8_t cid = 0;
+    bool has_cid = false;
+    if (!qmi::ims::voice::ParseDialCallResp(mv, rc, cid, has_cid)) return false;
+    std::printf("  VOICE_DIAL_CALL(0x20): rc=%u err=%s (0x%04X)", rc.result, qmi::ErrorName(rc.error), rc.error);
+    if (has_cid) std::printf(" call_id=%u", cid);
+    std::printf("\n");
+    DumpTlvs(mv);
+    return rc.Ok();
+}
+
+bool RunVoiceAnswer(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== VOICE_ANSWER_CALL (0x0022) call_id=%u ===\n", opt.call_id);
+    ipcr::RouterService svc{};
+    if (!FindAndBindVoice(port, cli, opt, svc)) return false;
+    auto req = qmi::ims::voice::BuildAnswerCallReq(cli.NextTxnId(), opt.call_id,
+                                                   opt.has_dial_call_type, opt.dial_call_type);
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (!DoQmi(cli, svc.addr, req, mv, raw, opt) || !qmi::ParseResultCode(mv, rc)) return false;
+    std::printf("  VOICE_ANSWER_CALL(0x22): rc=%u err=%s (0x%04X)\n",
+                rc.result, qmi::ErrorName(rc.error), rc.error);
+    DumpTlvs(mv);
+    return rc.Ok();
+}
+
+bool RunVoiceEnd(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== VOICE_END_CALL (0x0021) call_id=%u ===\n", opt.call_id);
+    ipcr::RouterService svc{};
+    if (!FindAndBindVoice(port, cli, opt, svc)) return false;
+    auto req = qmi::ims::voice::BuildEndCallReq(cli.NextTxnId(), opt.call_id);
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (!DoQmi(cli, svc.addr, req, mv, raw, opt) || !qmi::ParseResultCode(mv, rc)) return false;
+    std::printf("  VOICE_END_CALL(0x21): rc=%u err=%s (0x%04X)\n",
+                rc.result, qmi::ErrorName(rc.error), rc.error);
+    DumpTlvs(mv);
+    return rc.Ok();
+}
+
+bool RunVoiceDtmf(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::printf("=== VOICE_BURST_DTMF (0x0028) call_id=%u digits='%s' ===\n",
+                opt.call_id, opt.dtmf_digits.c_str());
+    ipcr::RouterService svc{};
+    if (!FindAndBindVoice(port, cli, opt, svc)) return false;
+    auto req = qmi::ims::voice::BuildBurstDtmfReq(cli.NextTxnId(), opt.call_id, opt.dtmf_digits);
+    if (req.empty()) {
+        std::printf("  [!] Invalid DTMF digits.\n");
+        return false;
+    }
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    if (!DoQmi(cli, svc.addr, req, mv, raw, opt) || !qmi::ParseResultCode(mv, rc)) return false;
+    std::printf("  VOICE_BURST_DTMF(0x28): rc=%u err=%s (0x%04X)\n",
+                rc.result, qmi::ErrorName(rc.error), rc.error);
+    DumpTlvs(mv);
+    return rc.Ok();
+}
+
+bool DecodeHexBytes(const std::string& hex, std::vector<uint8_t>& out) {
+    out.clear();
+    if (hex.empty() || (hex.size() % 2u) != 0u) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.reserve(hex.size() / 2u);
+    for (size_t i = 0; i < hex.size(); i += 2u) {
+        const int hi = nib(hex[i]);
+        const int lo = nib(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return true;
+}
+
+bool RunWmsSendPdu(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
+    std::vector<uint8_t> pdu;
+    if (!DecodeHexBytes(opt.hex_pdu, pdu) || pdu.size() > 255u) {
+        std::printf("  [!] Invalid hex PDU (must be even-length hex, 1..255 bytes).\n");
+        return false;
+    }
+    std::printf("=== WMS_RAW_SEND (0x0020) len=%zu format=GW_PP(6) sms_on_ims=%u (TLV 0x13) sub=%u ===\n",
+                pdu.size(), opt.sms_on_ims ? 1u : 0u, opt.sub_id);
+    ipcr::RouterService svc{};
+    if (!FindServiceMpss(port, qmi::svc::kWms, 1, svc)) {
+        std::printf("  WMS (0x0005) not found.\n");
+        return false;
+    }
+    qmi::MessageView mv;
+    std::vector<uint8_t> raw;
+    qmi::ResultCode rc{};
+    auto breq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsBindSubscription)
+                    .AddU8(0x01, static_cast<uint8_t>(opt.sub_id))
+                    .Finish();
+    if (DoQmi(cli, svc.addr, breq, mv, raw, opt) && qmi::ParseResultCode(mv, rc)) {
+        std::printf("  WMS_BIND_SUBSCRIPTION(0x4C, sub=%u): rc=%u err=%s (0x%04X)\n",
+                    opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+    }
+
+    auto req = qmi::ims::wms::BuildRawSendReq(cli.NextTxnId(), pdu, qmi::ims::wms::kFormatGwPp, opt.sms_on_ims);
+    if (!DoQmi(cli, svc.addr, req, mv, raw, opt)) return false;
+    qmi::ims::wms::RawSendResp r{};
+    if (!qmi::ims::wms::ParseRawSendResp(mv, rc, r)) {
+        std::printf("  Failed to parse WMS_RAW_SEND response.\n");
+        return false;
+    }
+    std::printf("  WMS_RAW_SEND(0x20): rc=%u err=%s (0x%04X)", rc.result, qmi::ErrorName(rc.error), rc.error);
+    if (r.has_message_id) std::printf(" message_id=%u", r.message_id);
+    if (r.has_cause_code) std::printf(" cause_code=%u(0x%04X)", r.cause_code, r.cause_code);
+    if (r.has_error_class) std::printf(" error_class=%u", r.error_class);
+    if (r.has_gw_cause_info) std::printf(" rp_cause=%u tp_cause=%u", r.rp_cause, r.tp_cause);
+    std::printf("\n");
+    DumpTlvs(mv);
+    return rc.Ok();
 }
 
 void RunIms(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
@@ -807,6 +1148,12 @@ void RunIms(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt
     qmi::MessageView mv;
     std::vector<uint8_t> raw;
     qmi::ResultCode rc{};
+
+    if (DoQmi(cli, svc.addr, qmi::ims::BuildImsaBindSubscriptionReq(cli.NextTxnId(), opt.sub_id), mv, raw, opt) &&
+        qmi::ParseResultCode(mv, rc)) {
+        std::printf("  IMSA_BIND_SUBSCRIPTION(0x33, sub=%u): rc=%u err=%s (0x%04X)\n",
+                    opt.sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+    }
 
     if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kImsaGetRegStatus), mv, raw, opt)) {
         qmi::ImsaRegStatus reg{};
@@ -828,9 +1175,7 @@ void RunIms(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt
     if (DoQmi(cli, svc.addr, qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kImsaGetSrvStatus), mv, raw, opt)) {
         qmi::ImsaSrvStatus srv{};
         if (qmi::ParseImsaSrvStatusResp(mv, rc, srv) && rc.Ok()) {
-            if (srv.voip_valid) std::printf("  VoLTE/IP : %s\n", qmi::ImsaServiceStateName(srv.voip_status));
-            if (srv.sms_valid) std::printf("  SMSoIP   : %s\n", qmi::ImsaServiceStateName(srv.sms_status));
-            if (srv.vt_valid) std::printf("  ViLTE/VT : %s\n", qmi::ImsaServiceStateName(srv.vt_status));
+            PrintImsaSrvStatus(srv);
         } else {
             std::printf("  GET_IMS_SRV_STATUS error: %s (0x%04X)\n", qmi::ErrorName(rc.error), rc.error);
         }
@@ -1414,8 +1759,65 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
         } else if (std::strcmp(a, "--sub") == 0 && i + 1 < argc) {
             if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
             opt.sub_id = val;
+        } else if (std::strcmp(a, "--volte") == 0) {
+            if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
+                if (!ParseU32Arg(argv[++i], val)) return false;
+                opt.has_volte = true;
+                opt.volte_val = static_cast<uint8_t>(val);
+            } else {
+                opt.dial_call_type = qmi::ims::voice::kCallTypeVoip;
+                opt.has_dial_call_type = true;
+            }
+        } else if (std::strcmp(a, "--cs") == 0) {
+            opt.dial_call_type = qmi::ims::voice::kCallTypeVoice;
+            opt.has_dial_call_type = true;
+        } else if (std::strcmp(a, "--vt") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
+            opt.has_vt = true;
+            opt.vt_val = static_cast<uint8_t>(val);
+        } else if (std::strcmp(a, "--data") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
+            opt.has_data = true;
+            opt.data_val = static_cast<uint8_t>(val);
+        } else if (std::strcmp(a, "--wfc") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
+            opt.has_wfc = true;
+            opt.wfc_val = static_cast<uint8_t>(val);
+        } else if (std::strcmp(a, "--ims") == 0) {
+            if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
+                if (!ParseU32Arg(argv[++i], val)) return false;
+                opt.has_ims_en = true;
+                opt.ims_en_val = static_cast<uint8_t>(val);
+            } else {
+                opt.sms_on_ims = true;
+            }
+        } else if (std::strcmp(a, "--sms") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val > 1) return false;
+            opt.has_sms_en = true;
+            opt.sms_en_val = static_cast<uint8_t>(val);
+        } else if (std::strcmp(a, "--sms-tlv") == 0 && i + 1 < argc) {
+            if (!ParseU32Arg(argv[++i], val) || val < 0x10 || val > 0x2A) return false;
+            opt.has_sms_tlv = true;
+            opt.sms_tlv = static_cast<uint8_t>(val);
         } else if (a[0] != '-' && opt.command.empty()) {
             opt.command = a;
+        } else if (a[0] != '-' && opt.command == "voice-dial" && opt.dial_number.empty()) {
+            opt.dial_number = a;
+        } else if (a[0] != '-' && (opt.command == "voice-answer" || opt.command == "voice-end") &&
+                   opt.call_id == 0) {
+            if (!ParseU32Arg(a, val) || val == 0 || val > 255) return false;
+            opt.call_id = static_cast<uint8_t>(val);
+        } else if (a[0] != '-' && opt.command == "voice-dtmf") {
+            if (opt.call_id == 0) {
+                if (!ParseU32Arg(a, val) || val == 0 || val > 255) return false;
+                opt.call_id = static_cast<uint8_t>(val);
+            } else if (opt.dtmf_digits.empty()) {
+                opt.dtmf_digits = a;
+            } else {
+                return false;
+            }
+        } else if (a[0] != '-' && opt.command == "wms-send-pdu" && opt.hex_pdu.empty()) {
+            opt.hex_pdu = a;
         } else {
             return false;
         }
@@ -1423,12 +1825,19 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
     if ((opt.command == "set-attach-apn" || opt.command == "wds-test-data") && opt.apn.empty()) {
         return false;
     }
+    if (opt.command == "voice-dial" && opt.dial_number.empty()) return false;
+    if ((opt.command == "voice-answer" || opt.command == "voice-end") && opt.call_id == 0) return false;
+    if (opt.command == "voice-dtmf" && (opt.call_id == 0 || opt.dtmf_digits.empty())) return false;
+    if (opt.command == "wms-send-pdu" && opt.hex_pdu.empty()) return false;
     return opt.command == "check" || opt.command == "info" || opt.command == "sim" || opt.command == "net" ||
            opt.command == "pdc" || opt.command == "ims" || opt.command == "wms" || opt.command == "5g" ||
-           opt.command == "imss" || opt.command == "voice" || opt.command == "all" || opt.command == "scan-all" ||
-           opt.command == "ssctl-restart" || opt.command == "online" || opt.command == "lpm" ||
-           opt.command == "diag-rf" || opt.command == "wds-profiles" || opt.command == "set-attach-apn" ||
-           opt.command == "wds-test-data" || opt.command == "dds-get" || opt.command == "dds-set";
+           opt.command == "imss" || opt.command == "imss-enable" || opt.command == "voice" ||
+           opt.command == "voice-dial" || opt.command == "voice-answer" || opt.command == "voice-end" ||
+           opt.command == "voice-dtmf" || opt.command == "wms-send-pdu" || opt.command == "all" ||
+           opt.command == "scan-all" || opt.command == "ssctl-restart" || opt.command == "online" ||
+           opt.command == "lpm" || opt.command == "diag-rf" || opt.command == "wds-profiles" ||
+           opt.command == "set-attach-apn" || opt.command == "wds-test-data" || opt.command == "dds-get" ||
+           opt.command == "dds-set";
 }
 
 }  // namespace
@@ -1467,8 +1876,20 @@ int main(int argc, char** argv) {
         Run5g(port, cli, opt);
     } else if (opt.command == "imss") {
         RunImss(port, cli, opt);
+    } else if (opt.command == "imss-enable") {
+        if (!RunImssEnable(port, cli, opt)) rc = 1;
     } else if (opt.command == "voice") {
         RunVoice(port, cli, opt);
+    } else if (opt.command == "voice-dial") {
+        if (!RunVoiceDial(port, cli, opt)) rc = 1;
+    } else if (opt.command == "voice-answer") {
+        if (!RunVoiceAnswer(port, cli, opt)) rc = 1;
+    } else if (opt.command == "voice-end") {
+        if (!RunVoiceEnd(port, cli, opt)) rc = 1;
+    } else if (opt.command == "voice-dtmf") {
+        if (!RunVoiceDtmf(port, cli, opt)) rc = 1;
+    } else if (opt.command == "wms-send-pdu") {
+        if (!RunWmsSendPdu(port, cli, opt)) rc = 1;
     } else if (opt.command == "scan-all") {
         RunScanAll(port);
     } else if (opt.command == "ssctl-restart") {

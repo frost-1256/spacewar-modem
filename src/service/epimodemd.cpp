@@ -46,6 +46,7 @@ constexpr wchar_t kRmtfsReadyEvt[]  = L"Global\\SpacewarModem_RmtfsReady";
 constexpr wchar_t kRmtfsStopEvt[]   = L"Global\\SpacewarModem_RmtfsStop";
 constexpr wchar_t kIpaQmiReadyEvt[] = L"Global\\SpacewarModem_IpaQmiReady";
 constexpr wchar_t kIpaQmiStopEvt[]  = L"Global\\SpacewarModem_IpaQmiStop";
+constexpr wchar_t kImsdStopEvt[]    = L"Global\\SpacewarModem_ImsdStop";
 
 SERVICE_STATUS_HANDLE g_svc_handle = nullptr;
 SERVICE_STATUS g_svc_status = {};
@@ -522,6 +523,7 @@ void RunModemSupervisor() {
     const std::wstring ipa_probe = g_base_dir + L"\\epiipaprobe.exe";
     const std::wstring rmtfs_exe = g_base_dir + L"\\epirmtfs.exe";
     const std::wstring ipaqmi_exe = g_base_dir + L"\\epiipaqmi.exe";
+    const std::wstring imsd_exe = g_base_dir + L"\\epiimsd.exe";
     const std::wstring modem_probe = g_base_dir + L"\\epimodemprobe.exe";
     const std::wstring efs_dir = g_base_dir + L"\\efs";
 
@@ -550,6 +552,15 @@ void RunModemSupervisor() {
     ipaqmi.cmdline = L"\"" + ipaqmi_exe + L"\" --ready-event \"" + kIpaQmiReadyEvt +
                      L"\" --stop-event \"" + kIpaQmiStopEvt + L"\"";
     ipaqmi.log_path = g_base_dir + L"\\epiipaqmi.log";
+
+    ChildProc imsd{};
+    const bool has_imsd = FileExistsW(imsd_exe);
+    if (has_imsd) {
+        imsd.name = L"epiimsd";
+        imsd.stop_event = CreateEventW(nullptr, TRUE, FALSE, kImsdStopEvt);
+        imsd.cmdline = L"\"" + imsd_exe + L"\" --sub 0 --stop-event \"" + kImsdStopEvt + L"\"";
+        imsd.log_path = g_base_dir + L"\\epiimsd.log";
+    }
 
     // Report RUNNING early so Windows boot does not stall waiting on modem RF attach.
     ReportServiceStatus(SERVICE_RUNNING);
@@ -612,6 +623,10 @@ void RunModemSupervisor() {
             if (RunToolSync(L"\"" + modem_probe + L"\" online", 10000, ec)) {
                 LogMsg("epimodemprobe online exit=%lu", ec);
             }
+            if (has_imsd && !IsStopping()) {
+                LogMsg("Starting optional epiimsd (IMSDCM 0x0302 + IMSA/VOICE)...");
+                (void)StartChild(imsd);
+            }
             RefreshWwanSvc();
         }
     }
@@ -635,6 +650,10 @@ void RunModemSupervisor() {
                 break;
             }
         }
+        if (has_imsd && !IsChildRunning(imsd)) {
+            LogMsg("Respawning optional epiimsd...");
+            (void)StartChild(imsd);
+        }
         if (!ArmAmssBootDisabled()) {
             LogMsg("ERROR: AMSS ConfigFlags=1 re-arm failed in supervisor loop; shutting down AMSS!");
             service_exit_code = ERROR_REGISTRY_IO_FAILED;
@@ -656,6 +675,7 @@ shutdown_children:
             Sleep(500);
         }
         if (amss_quiesced) {
+            if (has_imsd) StopChild(imsd);
             StopChild(ipaqmi);
             StopChild(rmtfs);
         } else {
@@ -679,6 +699,7 @@ shutdown_children:
                 }
                 if (job_detached) {
                     LogMsg("CRITICAL: AMSS failed to quiesce; KILL_ON_JOB_CLOSE verified cleared so helpers stay alive.");
+                    if (has_imsd) CloseChildHandle(imsd);
                     CloseChildHandle(ipaqmi);
                     CloseChildHandle(rmtfs);
                     if (service_exit_code == NO_ERROR) service_exit_code = ERROR_BUSY;
@@ -696,6 +717,7 @@ shutdown_children:
                 Sleep(1000);
                 if (SetAmssDeviceEnabled(false)) {
                     amss_quiesced = true;
+                    if (has_imsd) StopChild(imsd);
                     StopChild(ipaqmi);
                     StopChild(rmtfs);
                     break;
@@ -709,6 +731,7 @@ shutdown:
     if (rmtfs.stop_event) CloseHandle(rmtfs.stop_event);
     if (ipaqmi.ready_event) CloseHandle(ipaqmi.ready_event);
     if (ipaqmi.stop_event) CloseHandle(ipaqmi.stop_event);
+    if (imsd.stop_event) CloseHandle(imsd.stop_event);
     if (!ArmAmssBootDisabled() && service_exit_code == NO_ERROR) {
         service_exit_code = ERROR_REGISTRY_IO_FAILED;
     }

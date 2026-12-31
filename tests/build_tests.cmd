@@ -17,7 +17,7 @@ set "LIB=%LIB%;%KIT%\Lib\%VER%\ucrt\x64;%KIT%\Lib\%VER%\um\x64"
 
 for %%D in ("%~dp0..") do set "ROOT=%%~fD"
 set "TESTS=%~1"
-if not defined TESTS set "TESTS=qmi_wire_test rmtfs_cow_test rmtfs_mem_test qmap_wire_test mbim_wire_test cli_smoke"
+if not defined TESTS set "TESTS=qmi_wire_test qmi_ims_test rmtfs_cow_test rmtfs_mem_test qmap_wire_test mbim_wire_test cli_smoke"
 
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo ALL_HOST_TESTS_PASSED: %TESTS%
@@ -40,6 +40,9 @@ cl /nologo /EHsc /W4 /WX /O2 /std:c++17 /permissive- /utf-8 /MT /D_WIN32_WINNT=0
 cl /nologo /EHsc /W4 /WX /O2 /std:c++17 /permissive- /utf-8 /MT /D_WIN32_WINNT=0x0A00 ^
  /Fo"%OUT%\\" /Fe"%OUT%\epirmtfs_x64.exe" ^
  "%ROOT%\src\rmtfs\epirmtfs.cpp" "%ROOT%\src\transport\ipcr_win.cpp" kernel32.lib || exit /b 1
+cl /nologo /EHsc /W4 /WX /O2 /std:c++17 /permissive- /utf-8 /MT /D_WIN32_WINNT=0x0A00 ^
+ /Fo"%OUT%\\" /Fe"%OUT%\epiimsd_x64.exe" ^
+ "%ROOT%\src\ims\epiimsd.cpp" "%ROOT%\src\transport\ipcr_win.cpp" kernel32.lib || exit /b 1
 
 call :expect_probe 2 || exit /b 1
 call :expect_probe 2 bogus || exit /b 1
@@ -54,7 +57,11 @@ call :expect_rmtfs 2 --shared-pa nothex || exit /b 1
 call :expect_rmtfs 1 --dry-run --efs-dir "%OUT%\nonexistent_efs" || exit /b 1
 call :expect_rmtfs 4 --reclaim-hlos || exit /b 1
 call :expect_rmtfs 2 --shared-pa 0xA0800000 --assign-mss --efs-dir "%OUT%\nonexistent_efs" || exit /b 1
-echo cli_smoke: 12 checks passed, 0 failures
+
+call :expect_imsd 0 --help || exit /b 1
+call :expect_imsd 0 --dry-run || exit /b 1
+call :expect_imsd 2 --bogus || exit /b 1
+echo cli_smoke: 15 checks passed, 0 failures
 exit /b 0
 
 :expect_probe
@@ -69,4 +76,11 @@ exit /b 1
 if %errorlevel%==%1 exit /b 0
 echo FAILED: epirmtfs %2 %3 %4 %5 -> exit %errorlevel%, expected %1
 type "%OUT%\rmtfs_out.txt"
+exit /b 1
+
+:expect_imsd
+"%OUT%\epiimsd_x64.exe" %2 %3 %4 %5 >"%OUT%\imsd_out.txt" 2>&1
+if %errorlevel%==%1 exit /b 0
+echo FAILED: epiimsd %2 %3 %4 %5 -> exit %errorlevel%, expected %1
+type "%OUT%\imsd_out.txt"
 exit /b 1

@@ -112,20 +112,32 @@ constexpr uint16_t kWmsGetServiceReadyStatus = 0x004A;
 constexpr uint16_t kWmsBindSubscription = 0x004C;
 
 // VOICE (0x09)
+constexpr uint16_t kVoiceIndReg = 0x0003;
+constexpr uint16_t kVoiceDialCall = 0x0020;
+constexpr uint16_t kVoiceEndCall = 0x0021;
+constexpr uint16_t kVoiceAnswerCall = 0x0022;
+constexpr uint16_t kVoiceBurstDtmf = 0x0028;
+constexpr uint16_t kVoiceStartContDtmf = 0x0029;
+constexpr uint16_t kVoiceStopContDtmf = 0x002A;
+constexpr uint16_t kVoiceAllCallStatusInd = 0x002E;
 constexpr uint16_t kVoiceGetAllCallInfo = 0x002F;
+constexpr uint16_t kVoiceManageCalls = 0x0031;
 constexpr uint16_t kVoiceBindSubscription = 0x0044;
 
 // IMSS (0x12)
+constexpr uint16_t kImssSetServiceEnableConfig = 0x008F;
 constexpr uint16_t kImssGetServiceEnableConfig = 0x0090;
+constexpr uint16_t kImssBindSubscription = 0x0098;
 
-// PDC (0x24)
+// PDC (0x24) — verified from SM7325 libqmiservices.so (0x27=DELETE, 0x28=GET_CONFIG_INFO)
 constexpr uint16_t kPdcReset = 0x0020;
 constexpr uint16_t kPdcGetSelectedConfig = 0x0022;
 constexpr uint16_t kPdcSetSelectedConfig = 0x0023;
 constexpr uint16_t kPdcListConfigs = 0x0024;
 constexpr uint16_t kPdcLoadConfig = 0x0025;
 constexpr uint16_t kPdcActivateConfig = 0x0026;
-constexpr uint16_t kPdcGetConfigInfo = 0x0027;
+constexpr uint16_t kPdcDeleteConfig = 0x0027;
+constexpr uint16_t kPdcGetConfigInfo = 0x0028;
 constexpr uint16_t kPdcDeactivateConfig = 0x0029;
 
 // IMSA (0x21)
@@ -134,6 +146,7 @@ constexpr uint16_t kImsaGetSrvStatus = 0x0021;
 constexpr uint16_t kImsaIndReg = 0x0022;
 constexpr uint16_t kImsaRegStatusInd = 0x0023;
 constexpr uint16_t kImsaSrvStatusInd = 0x0024;
+constexpr uint16_t kImsaBindSubscription = 0x0033;
 
 // SERVREG_NOTIF (0x42)
 constexpr uint16_t kServregRegisterListener = 0x0020;
@@ -597,12 +610,14 @@ struct PdcListConfigsInd {
     std::vector<PdcConfigEntry> configs;
 };
 
-inline std::vector<uint8_t> BuildPdcListConfigsReq(uint16_t txn_id, uint32_t config_type, uint32_t ind_token = 1,
-                                                   uint32_t list_length = 25) {
+// Verified from SM7325 libqmiservices.so & libqcrilNr.so (qmi_pdc_list_configs_follow_up_request):
+//   OPT 0x10 u32 ind_token, OPT 0x11 u32 list_length, OPT 0x12 u8 multi_support (max_wire = 18).
+inline std::vector<uint8_t> BuildPdcListConfigsReq(uint16_t txn_id, uint32_t ind_token = 1,
+                                                   uint32_t list_length = 25, uint8_t multi_support = 1) {
     MessageBuilder b(kFlagRequest, txn_id, msg::kPdcListConfigs);
     b.AddU32(0x10, ind_token);
     b.AddU32(0x11, list_length);
-    b.AddU32(0x12, config_type);
+    b.AddU8(0x12, multi_support);
     return b.Finish();
 }
 
@@ -712,6 +727,16 @@ struct ImsaSrvStatus {
     uint32_t voip_status = 0;
     bool vt_valid = false;
     uint32_t vt_status = 0;
+    bool sms_rat_valid = false;
+    uint32_t sms_rat = 0;      // 0=WLAN, 1=IWLAN, 2=WWAN, 3=UNSPECIFIED
+    bool voip_rat_valid = false;
+    uint32_t voip_rat = 0;
+    bool vt_rat_valid = false;
+    uint32_t vt_rat = 0;
+    bool ut_valid = false;
+    uint32_t ut_status = 0;
+    bool ut_rat_valid = false;
+    uint32_t ut_rat = 0;
 };
 
 inline const char* ImsaServiceStateName(uint32_t s) {
@@ -723,17 +748,20 @@ inline const char* ImsaServiceStateName(uint32_t s) {
     }
 }
 
+// Verified from SM7325 libqmiservices.so (imsa RSP 0x21 / IND 0x24: all TLVs 0x10..0x1D are u32)
+// and libqcrilNr.so (qcril_qmi_ims_create_ServiceStatusInfoList @ 0x921bac).
 inline bool ParseImsaSrvStatusResp(const MessageView& m, ResultCode& rc, ImsaSrvStatus& out) {
     out = ImsaSrvStatus{};
     if (!ParseResultCode(m, rc)) return false;
     if (!rc.Ok()) return true;
-    uint8_t flag = 0;
-    if (const auto* t = m.FindTlv(0x10); t && t->AsU8(flag)) out.sms_valid = (flag != 0);
-    if (const auto* t = m.FindTlv(0x11)) t->AsU32(out.sms_status);
-    if (const auto* t = m.FindTlv(0x12); t && t->AsU8(flag)) out.voip_valid = (flag != 0);
-    if (const auto* t = m.FindTlv(0x13)) t->AsU32(out.voip_status);
-    if (const auto* t = m.FindTlv(0x14); t && t->AsU8(flag)) out.vt_valid = (flag != 0);
-    if (const auto* t = m.FindTlv(0x15)) t->AsU32(out.vt_status);
+    if (const auto* t = m.FindTlv(0x10); t && t->AsU32(out.sms_status)) out.sms_valid = true;
+    if (const auto* t = m.FindTlv(0x11); t && t->AsU32(out.voip_status)) out.voip_valid = true;
+    if (const auto* t = m.FindTlv(0x12); t && t->AsU32(out.vt_status)) out.vt_valid = true;
+    if (const auto* t = m.FindTlv(0x13); t && t->AsU32(out.sms_rat)) out.sms_rat_valid = true;
+    if (const auto* t = m.FindTlv(0x14); t && t->AsU32(out.voip_rat)) out.voip_rat_valid = true;
+    if (const auto* t = m.FindTlv(0x15); t && t->AsU32(out.vt_rat)) out.vt_rat_valid = true;
+    if (const auto* t = m.FindTlv(0x16); t && t->AsU32(out.ut_status)) out.ut_valid = true;
+    if (const auto* t = m.FindTlv(0x17); t && t->AsU32(out.ut_rat)) out.ut_rat_valid = true;
     return true;
 }
 
@@ -868,6 +896,14 @@ inline std::vector<uint8_t> BuildWdsBindMuxDataPortReq(uint16_t txn_id, uint32_t
     b.AddU8(0x11, mux_id);
     b.AddU32(0x13, client_type);
     return b.Finish();
+}
+
+// Verified from SM7325 libqcrilNr.so: WDS_BIND_SUBSCRIPTION (0x00AF) MAN 0x01 u32 is 1-based
+// (1=PRIMARY, 2=SECONDARY, 3=TERTIARY), unlike IMSS/IMSA/VOICE which are 0-based.
+inline std::vector<uint8_t> BuildWdsBindSubscriptionReq(uint16_t txn_id, uint32_t sub_id_zero_based) {
+    return MessageBuilder(kFlagRequest, txn_id, msg::kWdsBindSubscription)
+        .AddU32(0x01, sub_id_zero_based + 1u)
+        .Finish();
 }
 
 inline std::vector<uint8_t> BuildWdsSetIpFamilyReq(uint16_t txn_id, uint8_t ip_family) {
