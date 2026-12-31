@@ -91,11 +91,11 @@ public:
         memset(m_ch, 0, sizeof(m_ch));
         memset(&m_cnt, 0, sizeof(m_cnt));
         for (uint32_t i = 0; i < kActiveRingCount; ++i) {
-            m_ch[i].ipa_ep    = kSpacewarPipes[i].ipa_ep;
-            m_ch[i].direction = kSpacewarPipes[i].direction;
-            m_ch[i].gsi_ch    = kSpacewarPipes[i].gsi_ch;
-            m_ch[i].ev_ch     = kSpacewarPipes[i].ev_ch;
-            m_ch[i].buf_size  = kSpacewarPipes[i].buf_size;
+            m_ch[i].ipa_ep    = kActiveIpaSocProfile.pipes[i].ipa_ep;
+            m_ch[i].direction = kActiveIpaSocProfile.pipes[i].direction;
+            m_ch[i].gsi_ch    = kActiveIpaSocProfile.pipes[i].gsi_ch;
+            m_ch[i].ev_ch     = kActiveIpaSocProfile.pipes[i].ev_ch;
+            m_ch[i].buf_size  = kActiveIpaSocProfile.pipes[i].buf_size;
             m_ch[i].sw_state  = EPIIPA_CH_NOT_ALLOCATED;
         }
     }
@@ -527,10 +527,10 @@ public:
               (EPIIPA_FLAG_MMIO_READ_PERFORMED | EPIIPA_FLAG_POFX_ACTIVE)));
         for (uint32_t i = 0; i < EPIIPA_GSI_TRACK_CHANS; ++i) {
             EPIIPA_GSI_CH_INFO& out = diag.channels[i];
-            out.ipaEp     = kSpacewarPipes[i].ipa_ep;
-            out.direction = kSpacewarPipes[i].direction;
-            out.gsiCh     = kSpacewarPipes[i].gsi_ch;
-            out.evCh      = kSpacewarPipes[i].ev_ch;
+            out.ipaEp     = kActiveIpaSocProfile.pipes[i].ipa_ep;
+            out.direction = kActiveIpaSocProfile.pipes[i].direction;
+            out.gsiCh     = kActiveIpaSocProfile.pipes[i].gsi_ch;
+            out.evCh      = kActiveIpaSocProfile.pipes[i].ev_ch;
             if (i < kActiveRingCount) {
                 out.swState       = m_ch[i].sw_state;
                 out.ringCapacity  = m_ch[i].tre_ring.Capacity();
@@ -749,7 +749,7 @@ private:
         GsiWrite32(chBase + kGsiChCntxt1, (chPrev1 & 0xFFF00000U) | (ch.tre_ring.RingBytes() & 0x000FFFFFU));
         GsiWrite32(chBase + kGsiChBaseLsb, static_cast<uint32_t>(ch.tre_ring.BaseIova() & 0xFFFFFFFFULL));
         GsiWrite32(chBase + kGsiChBaseMsb, static_cast<uint32_t>(ch.tre_ring.BaseIova() >> 32));
-        const IpaGsiQosCfg& q = kSpacewarPipeQos[roleIdx];
+        const IpaGsiQosCfg& q = kActiveIpaSocProfile.pipeQos[roleIdx];
         const uint32_t qosPrev = GsiRead32(chBase + kGsiChQos);
         GsiWrite32(chBase + kGsiChQos, EncodeGsiChQos(qosPrev, q.weight, q.max_prefetch, 0U,
                                                       q.prefetch_mode, q.esc_buf_size, q.use_esc_buf_only));

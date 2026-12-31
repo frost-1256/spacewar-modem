@@ -31,9 +31,9 @@ public:
         m_device = device;
         m_info = {};
         m_info.state = EPIIPA_FW_NOT_LOADED;
-        m_info.pasId = kIpaPasId;
-        m_info.loadPhysAddr = kIpaFwCarveoutDefault;
-        m_info.carveoutSize = kIpaFwCarveoutSize;
+        m_info.pasId = kActiveIpaSocProfile.pasId;
+        m_info.loadPhysAddr = kActiveIpaSocProfile.fwCarveoutDefault;
+        m_info.carveoutSize = kActiveIpaSocProfile.fwCarveoutSize;
         m_info.fwStep = EPIIPA_FW_STEP_NONE;
         m_info.treeInterfaceVer = kQcTreeInterfaceVersion;
         m_info.treeMajorVer = 1U;
@@ -73,7 +73,7 @@ public:
         }
 
         const bool allowDhms = (allowDhmsOverride != FALSE);
-        m_info.pasId = kIpaPasId;
+        m_info.pasId = kActiveIpaSocProfile.pasId;
         m_info.loadPhysAddr = primaryAddr;
         m_info.carveoutSize = carveoutSize;
         m_info.mdtPhysAddr = 0ULL;
@@ -96,7 +96,7 @@ public:
         uint32_t elfSize = 0U;
         NTSTATUS st = ReadFirmwareFile(fwPath, &elfBuf, &elfSize);
         if (!NT_SUCCESS(st) && IsNotFoundStatus(st) && IsDefaultFirmwarePath(fwPath)) {
-            st = ReadFirmwareFile(EPIIPA_LEGACY_FW_PATH, &elfBuf, &elfSize);
+            st = ReadFirmwareFile(kActiveIpaSocProfile.legacyFwPath, &elfBuf, &elfSize);
         }
         if (!NT_SUCCESS(st) || !elfBuf) {
             m_info.state = EPIIPA_FW_FILE_ERROR;
@@ -138,10 +138,11 @@ public:
         //    overrode to another address and allowed fallback, fall back to 0x8B100000 on MEM_SETUP failure.
         st = TryPasSequence(elfBuf, parsed, primaryAddr, carveoutSize, allowDhms);
         if (!NT_SUCCESS(st) && allowFallback && m_info.state == EPIIPA_FW_MEMSETUP_FAILED &&
-            primaryAddr != kIpaFwCarveoutPilc && IsValidFwCarveout(kIpaFwCarveoutPilc, carveoutSize, false)) {
-            st = TryPasSequence(elfBuf, parsed, kIpaFwCarveoutPilc, carveoutSize, false);
+            primaryAddr != kActiveIpaSocProfile.fwCarveoutPilc &&
+            IsValidFwCarveout(kActiveIpaSocProfile.fwCarveoutPilc, carveoutSize, false)) {
+            st = TryPasSequence(elfBuf, parsed, kActiveIpaSocProfile.fwCarveoutPilc, carveoutSize, false);
             if (NT_SUCCESS(st)) {
-                m_info.loadPhysAddr = kIpaFwCarveoutPilc;
+                m_info.loadPhysAddr = kActiveIpaSocProfile.fwCarveoutPilc;
                 outFlags |= EPIIPA_FLAG_FW_USED_FALLBACK;
             }
         }
@@ -286,7 +287,7 @@ private:
     NTSTATUS AllocContigBuffer(uint32_t bytes, MdtAlloc& out) noexcept {
         memset(&out, 0, sizeof(out));
         const uint32_t aligned = (bytes + (kPageSize - 1U)) & ~(kPageSize - 1U);
-        if (aligned == 0U || aligned > kIpaFwContigAllocSize) {
+        if (aligned == 0U || aligned > kActiveIpaSocProfile.fwContigAllocSize) {
             return STATUS_INVALID_PARAMETER;
         }
         // Binary-verified against qcipa7325.sys (0x14000F1DC..0x14000F2E8):
@@ -294,7 +295,7 @@ private:
         // (ARM64 Normal Non-Cacheable) so unaligned memcpy is fault-free and coherent with TZ.
         PHYSICAL_ADDRESS low{}, high{}, boundary{};
         high.QuadPart     = static_cast<LONGLONG>(kMaxPhysAddr32);
-        boundary.QuadPart = static_cast<LONGLONG>(kIpaFwContigBoundary);
+        boundary.QuadPart = static_cast<LONGLONG>(kActiveIpaSocProfile.fwContigBoundary);
         PVOID va = MmAllocateContiguousMemorySpecifyCache(aligned, low, high, boundary, MmWriteCombined);
         if (!va) {
             boundary.QuadPart = 0LL;
@@ -333,7 +334,7 @@ private:
         // and runs PAS_INIT_IMAGE -> PAS_MEM_SETUP -> PAS_AUTH_AND_RESET -> PAS_SHUTDOWN.
         m_info.fwStep = EPIIPA_FW_STEP_MDT_ALLOC;
         MdtAlloc mdt{};
-        NTSTATUS st = AllocContigBuffer(kIpaFwContigAllocSize, mdt);
+        NTSTATUS st = AllocContigBuffer(kActiveIpaSocProfile.fwContigAllocSize, mdt);
         if (NT_SUCCESS(st) && !mdt.Va) st = STATUS_INSUFFICIENT_RESOURCES;
         if (!NT_SUCCESS(st)) {
             m_info.state = EPIIPA_FW_INIT_FAILED;
@@ -344,7 +345,7 @@ private:
 
         m_info.fwStep = EPIIPA_FW_STEP_CARVEOUT_MAP;
         MdtAlloc img{};
-        st = AllocContigBuffer(kIpaFwContigAllocSize, img);
+        st = AllocContigBuffer(kActiveIpaSocProfile.fwContigAllocSize, img);
         if (NT_SUCCESS(st) && !img.Va) st = STATUS_INSUFFICIENT_RESOURCES;
         if (!NT_SUCCESS(st)) {
             FreeContigBuffer(mdt);
@@ -375,7 +376,7 @@ private:
         // Step 1: QCOM_SCM_PIL_PAS_INIT_IMAGE (0x02000201, ParamId 0x82)
         m_info.fwStep = EPIIPA_FW_STEP_PAS_INIT_IMAGE;
         PasSmcCall smc{};
-        if (!BuildPasInitImageSmc(kIpaPasId, mdt.Pa, smc)) {
+        if (!BuildPasInitImageSmc(kActiveIpaSocProfile.pasId, mdt.Pa, smc)) {
             FreeContigBuffer(img);
             FreeContigBuffer(mdt);
             m_info.state = EPIIPA_FW_INIT_FAILED;
@@ -395,7 +396,7 @@ private:
 
         // Step 2: QCOM_SCM_PIL_PAS_MEM_SETUP (0x02000202, ParamId 0x03) using HLOS img.Pa
         m_info.fwStep = EPIIPA_FW_STEP_PAS_MEM_SETUP;
-        if (!BuildPasMemSetupHlosSmc(kIpaPasId, img.Pa, memSetupSize, smc)) {
+        if (!BuildPasMemSetupHlosSmc(kActiveIpaSocProfile.pasId, img.Pa, memSetupSize, smc)) {
             FreeContigBuffer(img);
             FreeContigBuffer(mdt);
             m_info.state = EPIIPA_FW_CARVEOUT_INVALID;
@@ -414,13 +415,13 @@ private:
 
         // Step 3: QCOM_SCM_PIL_PAS_AUTH_AND_RESET (0x02000205, ParamId 0x01)
         m_info.fwStep = EPIIPA_FW_STEP_PAS_AUTH_RESET;
-        BuildPasAuthResetSmc(kIpaPasId, smc);
+        BuildPasAuthResetSmc(kActiveIpaSocProfile.pasId, smc);
         st = SendSipSmc(smc, &raw);
         m_info.lastSmcRawStatus = raw;
         if (!NT_SUCCESS(st)) {
             // Best-effort PAS_SHUTDOWN to release any TZ lock before freeing img.
             PasSmcCall sd{};
-            BuildPasShutdownSmc(kIpaPasId, sd);
+            BuildPasShutdownSmc(kActiveIpaSocProfile.pasId, sd);
             uint32_t sdRaw = 0U;
             if (NT_SUCCESS(SendSipSmc(sd, &sdRaw))) {
                 FreeContigBuffer(img);
@@ -434,7 +435,7 @@ private:
         // Step 4: QCOM_SCM_PIL_PAS_SHUTDOWN (0x02000206, ParamId 0x01) — matches qcipa7325.sys
         // 0x14000E9A8! TZ has already copied verified FW into IPA internal SRAM; shutdown
         // releases TZ protection on HLOS img.Pa so we can safely free it (fail-closed leak guard).
-        BuildPasShutdownSmc(kIpaPasId, smc);
+        BuildPasShutdownSmc(kActiveIpaSocProfile.pasId, smc);
         uint32_t sdRaw = 0U;
         const NTSTATUS sdSt = SendSipSmc(smc, &sdRaw);
         if (NT_SUCCESS(sdSt)) {
@@ -457,7 +458,7 @@ private:
         UNICODE_STRING uPath{};
         UNICODE_STRING uDefault{};
         RtlInitUnicodeString(&uPath, path);
-        RtlInitUnicodeString(&uDefault, EPIIPA_DEFAULT_FW_PATH);
+        RtlInitUnicodeString(&uDefault, kActiveIpaSocProfile.primaryFwPath);
         return RtlEqualUnicodeString(&uPath, &uDefault, TRUE) != FALSE;
     }
 

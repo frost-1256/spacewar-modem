@@ -554,7 +554,7 @@ private:
         }
         NTSTATUS st = STATUS_NOT_SUPPORTED;
         if (m_info.mmuiVersion == kMmuiVersionV2 && m_mmuiV2.SetStateEx != nullptr) {
-            st = m_mmuiV2.SetStateEx(m_mmuiV2.Base.Context, on, kIpaMmuiClientId);
+            st = m_mmuiV2.SetStateEx(m_mmuiV2.Base.Context, on, kActiveIpaSocProfile.mmuiClientId);
         } else if (m_mmuiV2.Base.SetState != nullptr) {
             st = m_mmuiV2.Base.SetState(m_mmuiV2.Base.Context, on);
         }

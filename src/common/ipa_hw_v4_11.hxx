@@ -13,67 +13,70 @@
 #include <string.h>
 
 #include "epiipa_ioctl.h"
+#include "modem_soc_profile.hxx"
 
 namespace epi::modem::ipa {
 
 // ============================================================================
 // 1. SM7325 / Spacewar Hardware Memory Map & Constants
+//    Sourced from kActiveIpaSocProfile (src/common/modem_soc_profile.hxx).
 //    Verified from spacewar.dts, sc7280.dtsi, DSDT.dsl, qcipa7325.inf.
 // ============================================================================
-constexpr uint64_t kIpaAcpiBar0PhysBase   = 0x01E40000ULL;
-constexpr uint32_t kIpaAcpiBar0Size       = 0x00060000U;
-constexpr uint64_t kIpaRegPhysBase        = 0x01E40000ULL;
-constexpr uint32_t kIpaRegSize            = 0x00008000U;
-constexpr uint64_t kIpaSramPhysBase       = 0x01E50000ULL;
-constexpr uint32_t kIpaSramOffsetInBar0   = 0x00010000U;
-constexpr uint32_t kIpaSramSize           = 0x00004AD0U;  // sc7280.dtsi ipa-shared
+constexpr uint64_t kIpaAcpiBar0PhysBase   = kActiveIpaSocProfile.bar0PhysBase;
+constexpr uint32_t kIpaAcpiBar0Size       = kActiveIpaSocProfile.bar0Size;
+constexpr uint64_t kIpaRegPhysBase        = kActiveIpaSocProfile.ipaRegPhysBase;
+constexpr uint32_t kIpaRegSize            = kActiveIpaSocProfile.ipaRegSize;
+constexpr uint64_t kIpaSramPhysBase       = kActiveIpaSocProfile.ipaSramPhysBase;
+constexpr uint32_t kIpaSramOffsetInBar0   = kActiveIpaSocProfile.ipaSramOffsetInBar0;
+constexpr uint32_t kIpaSramSize           = kActiveIpaSocProfile.ipaSramSize;
 
-constexpr uint64_t kGsiAcpiBar1PhysBase   = 0x01E00000ULL;
-constexpr uint32_t kGsiAcpiBar1Size       = 0x00030000U;
-constexpr uint64_t kGsiPhysBase           = 0x01E04000ULL;
-constexpr uint32_t kGsiOffsetInBar1       = 0x00004000U;
-constexpr uint32_t kGsiSize               = 0x00023000U;  // spacewar.dts / sc7280.dtsi
+constexpr uint64_t kGsiAcpiBar1PhysBase   = kActiveIpaSocProfile.bar1PhysBase;
+constexpr uint32_t kGsiAcpiBar1Size       = kActiveIpaSocProfile.bar1Size;
+constexpr uint64_t kGsiPhysBase           = kActiveIpaSocProfile.gsiPhysBase;
+constexpr uint32_t kGsiOffsetInBar1       = kActiveIpaSocProfile.gsiOffsetInBar1;
+constexpr uint32_t kGsiSize               = kActiveIpaSocProfile.gsiSize;
 
-constexpr uint32_t kIpaIrqSpi             = 654U;         // 0x28E
-constexpr uint32_t kIpaIrqGsi             = 686U;         // 0x2AE (DSDT)
-constexpr uint32_t kGsiIrqSpi             = 432U;         // 0x1B0
-constexpr uint32_t kGsiIrqGsi             = 464U;         // 0x1D0 (DSDT)
+constexpr uint32_t kIpaIrqSpi             = kActiveIpaSocProfile.ipaIrqSpi;
+constexpr uint32_t kIpaIrqGsi             = kActiveIpaSocProfile.ipaIrqGsi;
+constexpr uint32_t kGsiIrqSpi             = kActiveIpaSocProfile.gsiIrqSpi;
+constexpr uint32_t kGsiIrqGsi             = kActiveIpaSocProfile.gsiIrqGsi;
 
-constexpr uint32_t kIpaHwVerDts           = 0x14U;        // qcom,ipa-hw-ver = <0x14> (v4.11)
-constexpr uint32_t kGsiEeAp               = 0U;           // qcom,ee = <0x00>
-constexpr uint32_t kIpaPasId              = 15U;          // qcom,pas-id = <0x0f>
+constexpr uint32_t kIpaHwVerDts           = kActiveIpaSocProfile.ipaHwVer;
+constexpr uint32_t kGsiEeAp               = kActiveIpaSocProfile.apEe;
+constexpr uint32_t kIpaPasId              = kActiveIpaSocProfile.pasId;
 
 // Carveouts & PIL Reserved bounds (MemoryMapLib.c, spacewar.dts, qcpilEXT7325.inf, docs/PIL.md)
-constexpr uint64_t kPilReservedBase       = 0x85800000ULL;
-constexpr uint64_t kPilReservedEnd        = 0x9C700000ULL;
-constexpr uint64_t kDhmsCarveoutBase      = 0x8B200000ULL;  // XPU-protected DHMS on Windows SM7325
-constexpr uint64_t kDhmsCarveoutEnd       = 0x8B800000ULL;
-constexpr uint64_t kMpssCarveoutBase      = 0x8B800000ULL;
-constexpr uint64_t kMpssCarveoutEnd       = 0x9AE00000ULL;
-constexpr uint64_t kIpaFwCarveoutDts      = 0x8B700000ULL;  // Android DTS (inside Windows DHMS!)
-constexpr uint64_t kIpaFwCarveoutPilc     = 0x8B100000ULL;  // qcpilEXT7325.inf (Windows SM7325 IPA PIL)
-constexpr uint64_t kIpaFwCarveoutDefault  = kIpaFwCarveoutPilc;
-constexpr uint32_t kIpaFwCarveoutSize     = 0x00010000U;    // 64 KiB
-constexpr uint32_t kIpaFwContigAllocSize  = 0x00063000U;    // qcipa7325.sys 0x14000F598
-constexpr uint32_t kIpaFwContigBoundary   = 0x00080000U;    // qcipa7325.sys 0x14000F1DC (512 KiB)
+constexpr uint64_t kPilReservedBase       = kActiveIpaSocProfile.pilReservedBase;
+constexpr uint64_t kPilReservedEnd        = kActiveIpaSocProfile.pilReservedEnd;
+constexpr uint64_t kDhmsCarveoutBase      = kActiveIpaSocProfile.dhmsCarveoutBase;
+constexpr uint64_t kDhmsCarveoutEnd       = kActiveIpaSocProfile.dhmsCarveoutEnd;
+constexpr uint64_t kMpssCarveoutBase      = kActiveIpaSocProfile.mpssCarveoutBase;
+constexpr uint64_t kMpssCarveoutEnd       = kActiveIpaSocProfile.mpssCarveoutEnd;
+constexpr uint64_t kIpaFwCarveoutDts      = kActiveIpaSocProfile.fwCarveoutDts;
+constexpr uint64_t kIpaFwCarveoutPilc     = kActiveIpaSocProfile.fwCarveoutPilc;
+constexpr uint64_t kIpaFwCarveoutDefault  = kActiveIpaSocProfile.fwCarveoutDefault;
+constexpr uint32_t kIpaFwCarveoutSize     = kActiveIpaSocProfile.fwCarveoutSize;
+constexpr uint32_t kIpaFwContigAllocSize  = kActiveIpaSocProfile.fwContigAllocSize;
+constexpr uint32_t kIpaFwContigBoundary   = kActiveIpaSocProfile.fwContigBoundary;
 // Note: IPA_REG + 0x4034 is IPA_SUSPEND_IRQ_EN_EE_n (qcipa7325.sys 0x140014F78
 // IPAHalDisableSuspendIRQForEndpoint), NOT clock gating. Clock gating is IPA_CLKON_CFG (+0x44).
-constexpr uint64_t kIpaGsiCarveoutDts     = 0x8B710000ULL;  // spacewar.dts ipa_gsi@8b710000
-constexpr uint32_t kIpaGsiCarveoutSize    = 0x0000A000U;    // 40 KiB
+constexpr uint64_t kIpaGsiCarveoutDts     = kActiveIpaSocProfile.gsiCarveoutDts;
+constexpr uint32_t kIpaGsiCarveoutSize    = kActiveIpaSocProfile.gsiCarveoutSize;
 
 // OCIMEM & APPS SMMU-500 (spacewar.dts, qcipa7325.inf, IORT.dsl)
-constexpr uint32_t kIpaOciMemPhysBase     = 0x146A8000U;
-constexpr uint32_t kIpaOciMemSize         = 0x00002000U;
-constexpr uint32_t kIpaSmmuIovaPoolBase   = 0x20000000U;
-constexpr uint32_t kIpaSmmuIovaPoolSize   = 0x20000000U;
-constexpr uint64_t kAppsSmmuPhysBase      = 0x15000000ULL;
-constexpr uint32_t kAppsSmmuSize          = 0x00080000U;
-constexpr uint32_t kIpaSmmuSidAp          = 0x0480U;
-constexpr uint32_t kIpaSmmuSidWlan        = 0x0481U;
-constexpr uint32_t kIpaSmmuSidUc          = 0x0482U;
-constexpr uint32_t kIpaSmmuSid11ad        = 0x0483U;
-constexpr uint32_t kIpaSmmuSidAux         = 0x0484U;
+constexpr uint32_t kIpaOciMemPhysBase     = kActiveIpaSocProfile.ociMemPhysBase;
+constexpr uint32_t kIpaOciMemSize         = kActiveIpaSocProfile.ociMemSize;
+constexpr uint32_t kIpaSmmuIovaPoolBase   = kActiveIpaSocProfile.smmuIovaPoolBase;
+constexpr uint32_t kIpaSmmuIovaPoolSize   = kActiveIpaSocProfile.smmuIovaPoolSize;
+constexpr uint64_t kAppsSmmuPhysBase      = kActiveIpaSocProfile.appsSmmuPhysBase;
+constexpr uint32_t kAppsSmmuSize          = kActiveIpaSocProfile.appsSmmuSize;
+constexpr uint32_t kIpaSmmuSidAp          = kActiveIpaSocProfile.smmuSids[0];
+constexpr uint32_t kIpaSmmuSidWlan        = kActiveIpaSocProfile.smmuSids[1];
+constexpr uint32_t kIpaSmmuSidUc          = kActiveIpaSocProfile.smmuSids[2];
+constexpr uint32_t kIpaSmmuSid11ad        = kActiveIpaSocProfile.smmuSids[3];
+constexpr uint32_t kIpaSmmuSidAux         = kActiveIpaSocProfile.smmuSids[4];
 
+static_assert(kIpaMaxSmmuSids == EPIIPA_SMMU_SID_COUNT, "IpaSocProfile SID count matches IOCTL ABI");
 constexpr uint32_t kIpaSmmuSids[EPIIPA_SMMU_SID_COUNT] = {
     kIpaSmmuSidAp, kIpaSmmuSidWlan, kIpaSmmuSidUc, kIpaSmmuSid11ad, kIpaSmmuSidAux};
 
@@ -849,7 +852,7 @@ constexpr uint32_t kGsiEvTypeGpi        = 0x02U;
 constexpr uint32_t kGsiIntTypeMsi       = 0x00U;
 constexpr uint32_t kGsiIntTypeIrq       = 0x01U;
 constexpr uint32_t kGsiEeTypeIrqMask    = 0x0000007FU;
-constexpr uint32_t kGsiEeIrqMask17      = 0x0001FFFFU;  // 17 ch/ev supported on SM7325
+constexpr uint32_t kGsiEeIrqMask17      = kActiveIpaSocProfile.gsiEeIrqMask;  // 17 ch/ev supported on SM7325
 constexpr uint32_t kGsiEeGlobIrqEn      = 0x00000001U;  // qcipa7325.sys 0x140061EA8
 constexpr uint32_t kGsiEeGsiIrqEn       = 0x0000000EU;  // qcipa7325.sys 0x140061ED8
 
@@ -926,36 +929,13 @@ enum EndpointRole : uint8_t {
     EP_ROLE_COUNT    = 4
 };
 
-struct EndpointConfig {
-    uint8_t  ipa_ep;
-    uint8_t  direction;     // 0 = TX (AP->IPA), 1 = RX (IPA->AP)
-    uint8_t  gsi_ch;
-    uint8_t  ev_ch;
-    uint16_t ring_capacity; // Power of 2 (usable = ring_capacity - 1)
-    uint16_t buf_size;
-};
+using EndpointConfig = IpaEndpointProfile;
+using IpaGsiQosCfg = IpaGsiQosProfile;
 
-struct IpaGsiQosCfg {
-    uint8_t weight;
-    uint8_t max_prefetch;
-    uint8_t prefetch_mode;
-    uint8_t use_esc_buf_only;
-    uint8_t esc_buf_size;
-};
+static_assert(kIpaMaxPipes == EP_ROLE_COUNT, "IpaSocProfile pipe count matches EP_ROLE_COUNT");
 
-constexpr EndpointConfig kSpacewarPipes[EP_ROLE_COUNT] = {
-    {7U,  0U, 5U,  2U, 64U, 2048U},    // AP_COMMAND_TX (TX->IPA, EE0 ch=5, ev=2)
-    {2U,  0U, 2U,  3U, 64U, 4096U},    // AP_MODEM_TX   (UL QMAPv5, EE0 ch=2, ev=3)
-    {16U, 1U, 7U,  9U, 64U, 16384U},   // AP_MODEM_RX   (DL QMAPv5 agg, EE0 ch=7, ev=9)
-    {9U,  1U, 14U, 1U, 64U, 2048U},    // AP_LAN_RX     (STATUS / DMA sink for ep=7, EE0 ch=14, ev=1)
-};
-
-constexpr IpaGsiQosCfg kSpacewarPipeQos[EP_ROLE_COUNT] = {
-    {1U, 0U, 2U, 1U, 8U},  // ep=7,  ch=5,  ev=2 (0x1400779F0[0])
-    {1U, 0U, 2U, 1U, 7U},  // ep=2,  ch=2,  ev=3 (0x1400779F0[2])
-    {1U, 0U, 1U, 1U, 0U},  // ep=16, ch=7,  ev=9 (0x1400779F0[3])
-    {1U, 0U, 1U, 1U, 0U},  // ep=9,  ch=14, ev=1 (0x1400779F0[1])
-};
+constexpr const EndpointConfig (&kSpacewarPipes)[EP_ROLE_COUNT] = kActiveIpaSocProfile.pipes;
+constexpr const IpaGsiQosCfg (&kSpacewarPipeQos)[EP_ROLE_COUNT] = kActiveIpaSocProfile.pipeQos;
 
 // ============================================================================
 // 7. GSI Transfer Ring Element (TRE) & Event Element (16 bytes each)
@@ -1813,7 +1793,7 @@ inline QmapDemuxStats DemuxQmapV5DlBuffer(const uint8_t* buf, size_t size,
 constexpr uint32_t kIpaPoFxComponentCount = 1U;
 constexpr uint32_t kIpaPoFxIdleStateCount = 2U;
 constexpr uint32_t kIpaPoFxPerfStateCount = 2U;
-constexpr uint32_t kIpaMmuiClientId       = 0x0BU;  // qcipa7325.sys 0x14001EDE8: SetStateEx(ctx, on, 0xB)
+constexpr uint32_t kIpaMmuiClientId       = kActiveIpaSocProfile.mmuiClientId;  // qcipa7325.sys 0x14001EDE8: SetStateEx(ctx, on, 0xB)
 constexpr uint64_t kIpaBusArbActiveBw     = 0x9218ULL;  // 37400 (ipa_resources.bin FSTATE 0)
 constexpr size_t   kIpaPepResourcesBytes  = 602U;
 

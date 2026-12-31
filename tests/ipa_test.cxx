@@ -157,8 +157,8 @@ static void TestCarveoutBounds() {
     CHECK(!IsPhysRangeBelow4GiB(0xFFFFF000ULL, 0x2000U));
     CHECK(IsPhysRangeBelow4GiB(0xFFFFF000ULL, 0x1000U));
 
-    // ABI v4 checks
-    CHECK(EPIIPA_ABI_VERSION == 4U);
+    // ABI v5 checks
+    CHECK(EPIIPA_ABI_VERSION == 5U);
     CHECK(sizeof(EPIIPA_IRQ_INFO) == 20U);
     CHECK(sizeof(EPIIPA_GSI_CH_INFO) == 72U);
     CHECK(sizeof(EPIIPA_FW_INFO) == 72U);

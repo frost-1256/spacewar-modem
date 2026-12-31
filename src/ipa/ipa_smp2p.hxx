@@ -33,7 +33,7 @@ static const GUID kGuidQcSmp2pInterface = {
 
 constexpr USHORT   kSmp2pIfaceSize      = 0x70U;
 constexpr USHORT   kSmp2pIfaceVersion   = 1U;
-constexpr uint32_t kSmp2pPidMpss        = 1U;
+constexpr uint32_t kSmp2pPidMpss        = kActiveIpaSocProfile.smp2pDestPid;
 constexpr int32_t  kSmp2pStatusOk       = 0;
 constexpr int32_t  kSmp2pStatusTryAgain = -3;
 constexpr int32_t  kSmp2pStatusNotFound = -6;
@@ -420,7 +420,7 @@ private:
 
         if (!m_outOpen && m_outCtx == nullptr && m_iface.Create) {
             PVOID outCtx = nullptr;
-            const int32_t rc = m_iface.Create(&outCtx, kSmp2pPidMpss, "ipa");
+            const int32_t rc = m_iface.Create(&outCtx, kActiveIpaSocProfile.smp2pDestPid, kActiveIpaSocProfile.smp2pName);
             m_outCtx = outCtx;
             KIRQL irql = 0;
             KeAcquireSpinLock(&m_stateLock, &irql);
@@ -436,7 +436,7 @@ private:
 
         if (!m_inOpen && m_inCtx == nullptr && m_iface.Register) {
             PVOID inCtx = nullptr;
-            const int32_t rc = m_iface.Register(&inCtx, kSmp2pPidMpss, "ipa");
+            const int32_t rc = m_iface.Register(&inCtx, kActiveIpaSocProfile.smp2pDestPid, kActiveIpaSocProfile.smp2pName);
             m_inCtx = inCtx;
             KIRQL irql = 0;
             KeAcquireSpinLock(&m_stateLock, &irql);

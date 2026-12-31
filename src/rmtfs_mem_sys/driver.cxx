@@ -29,6 +29,7 @@
 namespace {
 
 using namespace epi::modem::rmtfs_mem;
+using epi::modem::kActiveRmtfsSocProfile;
 
 constexpr ULONG kPoolTag = 'mRfE';
 
@@ -315,12 +316,13 @@ static NTSTATUS AssignMssLocked(DEVICE_CONTEXT* ctx) {
     }
 
     uint32_t rawStatus = 0U;
-    // Try SM7325 spacewar.dts `qcom,vm-nav-path` 3-VMID set (MSS_MSA | HLOS | NAV=0x2B) first;
-    // fall back to 2-VMID (MSS_MSA | HLOS) only if hypervisor rejects VMID_NAV.
-    NTSTATUS st = InvokeMpAssignLocked(ctx, TRUE, TRUE, &rawStatus);
+    // Try active SoC profile 3-VMID set (e.g. SM7325 spacewar.dts `qcom,vm-nav-path`:
+    // MSS_MSA | HLOS | NAV=0x2B) first; fall back to 2-VMID (MSS_MSA | HLOS) only if rejected.
+    const BOOLEAN tryNav = (kActiveRmtfsSocProfile.vmidCount >= 3U) ? TRUE : FALSE;
+    NTSTATUS st = InvokeMpAssignLocked(ctx, TRUE, tryNav, &rawStatus);
     if (NT_SUCCESS(st)) {
-        ctx->NavAssigned = TRUE;
-    } else {
+        ctx->NavAssigned = tryNav;
+    } else if (tryNav) {
         uint32_t fallbackStatus = 0U;
         const NTSTATUS fb = InvokeMpAssignLocked(ctx, TRUE, FALSE, &fallbackStatus);
         if (NT_SUCCESS(fb)) {
@@ -499,27 +501,30 @@ static NTSTATUS EvtDevicePrepareHardware(
     if (!ctx->DmaVa) {
         PHYSICAL_ADDRESS low{}, high{}, boundary{};
         high.QuadPart = static_cast<LONGLONG>(kMaxPhysAddr);
+        const uint32_t bufSize   = kActiveRmtfsSocProfile.bufferSize;
+        const uint32_t guardSize = kActiveRmtfsSocProfile.guardPageSize;
+        const uint32_t rawSize   = bufSize + 2U * guardSize;
         PVOID rawVa = MmAllocateContiguousMemorySpecifyCache(
-            kRawAllocSize, low, high, boundary, MmWriteCombined);
+            rawSize, low, high, boundary, MmWriteCombined);
         if (!rawVa) {
             WdfWaitLockRelease(ctx->Lock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         const uint64_t rawPa = static_cast<uint64_t>(MmGetPhysicalAddress(rawVa).QuadPart);
-        const uint64_t innerPa = rawPa + kGuardPageBytes;
-        if (!IsPhysRangeBelow4GiB(rawPa, kRawAllocSize) ||
-            !ctx->State.OnAllocated(innerPa, kDefaultBufferSize)) {
-            MmFreeContiguousMemorySpecifyCache(rawVa, kRawAllocSize, MmWriteCombined);
+        const uint64_t innerPa = rawPa + guardSize;
+        if (!IsPhysRangeBelow4GiB(rawPa, rawSize) ||
+            !ctx->State.OnAllocated(innerPa, bufSize)) {
+            MmFreeContiguousMemorySpecifyCache(rawVa, rawSize, MmWriteCombined);
             WdfWaitLockRelease(ctx->Lock);
             return STATUS_INVALID_ADDRESS;
         }
-        RtlZeroMemory(rawVa, kRawAllocSize);
+        RtlZeroMemory(rawVa, rawSize);
         KeMemoryBarrier();
         ctx->RawVa       = static_cast<UCHAR*>(rawVa);
-        ctx->RawSize     = kRawAllocSize;
-        ctx->DmaVa       = ctx->RawVa + kGuardPageBytes;
+        ctx->RawSize     = rawSize;
+        ctx->DmaVa       = ctx->RawVa + guardSize;
         ctx->DmaPa       = innerPa;
-        ctx->DmaSize     = kDefaultBufferSize;
+        ctx->DmaSize     = bufSize;
         ctx->NavAssigned = FALSE;
     }
 

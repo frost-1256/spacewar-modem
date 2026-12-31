@@ -85,7 +85,7 @@ static_assert(sizeof(MmuiInterfaceV2) == kMmuiSizeV2, "qcsmmu MMUI v2 size");
 static_assert(offsetof(MmuiInterfaceV2, SetStateEx) == 0x198U, "SetStateEx offset");
 
 inline ULONG SmmuRead32(PUCHAR base, uint32_t offset) noexcept {
-    if (offset > kAppsSmmuSize - sizeof(ULONG)) {
+    if (offset > kActiveIpaSocProfile.appsSmmuSize - sizeof(ULONG)) {
         return 0xFFFFFFFFUL;
     }
     return READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(base + offset));
@@ -189,8 +189,8 @@ inline void ProbeMmuiProvider(ULONG clientId, EPIIPA_SMMU_INFO& outInfo, uint32_
 // Never writes to the SMMU and unmaps immediately after reading.
 inline void AuditAppsSmmuReadOnly(EPIIPA_SMMU_INFO& outInfo) noexcept {
     PHYSICAL_ADDRESS pa{};
-    pa.QuadPart = static_cast<LONGLONG>(kAppsSmmuPhysBase);
-    PUCHAR base = static_cast<PUCHAR>(MmMapIoSpaceEx(pa, kAppsSmmuSize, PAGE_READONLY | PAGE_NOCACHE));
+    pa.QuadPart = static_cast<LONGLONG>(kActiveIpaSocProfile.appsSmmuPhysBase);
+    PUCHAR base = static_cast<PUCHAR>(MmMapIoSpaceEx(pa, kActiveIpaSocProfile.appsSmmuSize, PAGE_READONLY | PAGE_NOCACHE));
     if (!base) {
         outInfo.verdict = EPIIPA_SMMU_MAP_FAILED;
         return;
@@ -207,7 +207,7 @@ inline void AuditAppsSmmuReadOnly(EPIIPA_SMMU_INFO& outInfo) noexcept {
     outInfo.gfsr = gfsr;
 
     if (idr0 == 0xFFFFFFFFU || idr1 == 0xFFFFFFFFU) {
-        MmUnmapIoSpace(base, kAppsSmmuSize);
+        MmUnmapIoSpace(base, kActiveIpaSocProfile.appsSmmuSize);
         outInfo.verdict = EPIIPA_SMMU_MAP_FAILED;
         return;
     }
@@ -220,7 +220,7 @@ inline void AuditAppsSmmuReadOnly(EPIIPA_SMMU_INFO& outInfo) noexcept {
     for (uint32_t s = 0; s < EPIIPA_SMMU_SID_COUNT; ++s) {
         EPIIPA_SMMU_SID_INFO& info = outInfo.sids[s];
         memset(&info, 0, sizeof(info));
-        info.sid      = kIpaSmmuSids[s];
+        info.sid      = kActiveIpaSocProfile.smmuSids[s];
         info.s2crType = 0xFFU;
 
         for (uint32_t i = 0; i < geom.stream_count; ++i) {
@@ -240,7 +240,7 @@ inline void AuditAppsSmmuReadOnly(EPIIPA_SMMU_INFO& outInfo) noexcept {
 
         if (info.matchCount == 1U && info.s2crType == 0U && info.cbIndex < geom.bank_count) {
             const uint32_t cbBase = geom.bank_base + info.cbIndex * geom.page_size;
-            if (cbBase <= kAppsSmmuSize && (kAppsSmmuSize - cbBase) >= kPageSize) {
+            if (cbBase <= kActiveIpaSocProfile.appsSmmuSize && (kActiveIpaSocProfile.appsSmmuSize - cbBase) >= kPageSize) {
                 info.cbar      = SmmuRead32(base, geom.page_size + info.cbIndex * 4U);
                 info.sctlr     = SmmuRead32(base, cbBase + kSmmuCbSctlrOffset);
                 info.ttbr0Low  = SmmuRead32(base, cbBase + kSmmuCbTtbr0Offset);
@@ -252,7 +252,7 @@ inline void AuditAppsSmmuReadOnly(EPIIPA_SMMU_INFO& outInfo) noexcept {
         }
     }
 
-    MmUnmapIoSpace(base, kAppsSmmuSize);
+    MmUnmapIoSpace(base, kActiveIpaSocProfile.appsSmmuSize);
     outInfo.verdict = ClassifyIpaApStream(cr0, outInfo.sids[0]);
 }
 

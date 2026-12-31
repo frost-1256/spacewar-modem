@@ -42,6 +42,7 @@ namespace {
 
 using namespace epi::modem::ipa;
 using namespace epi::modem::ipa_drv;
+using epi::modem::kActiveIpaSocProfile;
 
 constexpr ULONG kPoolTag = 'aApI';
 constexpr ULONG kMaxRegPathChars = 260UL;
@@ -347,12 +348,12 @@ static void LoadDriverConfig(DEVICE_CONTEXT* ctx) noexcept {
     ctx->EnableQueryRemove = ReadEnableQueryRemove(ctx->Device);
     ctx->EnumerateMbbChild = (ReadRegDword(L"EnumerateMbbChild", 0UL) != 0UL) ? TRUE : FALSE;
     ctx->SmmuClientId      = ReadRegDword(L"SmmuClientId", 0xFFFFFFFFUL);
-    const ULONG fwAddr32   = ReadRegDword(L"FwLoadAddr", static_cast<ULONG>(kIpaFwCarveoutDefault));
+    const ULONG fwAddr32   = ReadRegDword(L"FwLoadAddr", static_cast<ULONG>(kActiveIpaSocProfile.fwCarveoutDefault));
     ctx->FwLoadAddr        = static_cast<ULONG64>(fwAddr32);
-    ctx->FwCarveoutSize    = ReadRegDword(L"FwCarveoutSize", kIpaFwCarveoutSize);
-    ctx->OciMemAddr        = ReadRegDword(L"OciMemAddr", kIpaOciMemPhysBase);
-    ctx->OciMemSize        = ReadRegDword(L"OciMemSize", kIpaOciMemSize);
-    ReadRegString(L"FirmwarePath", EPIIPA_DEFAULT_FW_PATH, ctx->FirmwarePath, kMaxRegPathChars);
+    ctx->FwCarveoutSize    = ReadRegDword(L"FwCarveoutSize", kActiveIpaSocProfile.fwCarveoutSize);
+    ctx->OciMemAddr        = ReadRegDword(L"OciMemAddr", kActiveIpaSocProfile.ociMemPhysBase);
+    ctx->OciMemSize        = ReadRegDword(L"OciMemSize", kActiveIpaSocProfile.ociMemSize);
+    ReadRegString(L"FirmwarePath", kActiveIpaSocProfile.primaryFwPath, ctx->FirmwarePath, kMaxRegPathChars);
     ReadRegString(L"PepResourcesPath", L"", ctx->PepResourcesPath, kMaxRegPathChars);
 
     if (ctx->EnableQueryRemove) {
@@ -373,7 +374,7 @@ static NTSTATUS ProbeHardwareRegsLocked(DEVICE_CONTEXT* ctx) noexcept {
     ctx->IpaHwVersion     = READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(ctx->IpaRegVa + kIpaRegVersion));
     ctx->IpaCompCfg       = READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(ctx->IpaRegVa + kIpaRegCompCfg));
     ctx->IpaSharedMemSize = READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(ctx->IpaRegVa + kIpaRegSharedMemSize));
-    ctx->GsiStatus        = READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(ctx->GsiVa + GsiStatusOff(kGsiEeAp)));
+    ctx->GsiStatus        = READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(ctx->GsiVa + GsiStatusOff(kActiveIpaSocProfile.apEe)));
     ctx->MmioReadsPerformed = TRUE;
     SetFlag(ctx, EPIIPA_FLAG_MMIO_READ_PERFORMED | EPIIPA_FLAG_MMIO_READ_ALLOWED);
     return STATUS_SUCCESS;
@@ -401,9 +402,9 @@ static void FillDiagSnapshotLocked(DEVICE_CONTEXT* ctx, EPIIPA_DIAG_INFO* out) n
     out->bar1.mapped   = (ctx->Bar1Va != nullptr) ? 1U : 0U;
     out->bar1.virtBase = reinterpret_cast<uint64_t>(ctx->Bar1Va);
 
-    out->ipaRegPhys  = kIpaRegPhysBase;
-    out->ipaSramPhys = kIpaSramPhysBase;
-    out->gsiPhys     = kGsiPhysBase;
+    out->ipaRegPhys  = kActiveIpaSocProfile.ipaRegPhysBase;
+    out->ipaSramPhys = kActiveIpaSocProfile.ipaSramPhysBase;
+    out->gsiPhys     = kActiveIpaSocProfile.gsiPhysBase;
 
     out->ipaIrq = ctx->IpaIrqInfo;
     out->gsiIrq = ctx->GsiIrqInfo;
@@ -1281,27 +1282,27 @@ static NTSTATUS EvtDevicePrepareHardware(
         const ULONGLONG base = static_cast<ULONGLONG>(desc->u.Memory.Start.QuadPart);
         const ULONG len = desc->u.Memory.Length;
 
-        if ((base == kIpaAcpiBar0PhysBase || memIdx == 0UL) && !ctx->Bar0Va &&
-            len >= (kIpaSramOffsetInBar0 + kIpaSramSize)) {
+        if ((base == kActiveIpaSocProfile.bar0PhysBase || memIdx == 0UL) && !ctx->Bar0Va &&
+            len >= (kActiveIpaSocProfile.ipaSramOffsetInBar0 + kActiveIpaSocProfile.ipaSramSize)) {
             PVOID va = MmMapIoSpaceEx(desc->u.Memory.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (va) {
                 ctx->Bar0Va    = static_cast<PUCHAR>(va);
                 ctx->Bar0Pa    = desc->u.Memory.Start;
                 ctx->Bar0Len   = len;
                 ctx->IpaRegVa  = ctx->Bar0Va;
-                ctx->IpaSramVa = ctx->Bar0Va + kIpaSramOffsetInBar0;
+                ctx->IpaSramVa = ctx->Bar0Va + kActiveIpaSocProfile.ipaSramOffsetInBar0;
                 SetFlag(ctx, EPIIPA_FLAG_BAR0_MAPPED);
             } else {
                 ctx->LastError = static_cast<uint32_t>(STATUS_INSUFFICIENT_RESOURCES);
             }
-        } else if ((base == kGsiAcpiBar1PhysBase || base == kGsiPhysBase || memIdx == 1UL) && !ctx->Bar1Va &&
-                   len >= kGsiSize) {
+        } else if ((base == kActiveIpaSocProfile.bar1PhysBase || base == kActiveIpaSocProfile.gsiPhysBase || memIdx == 1UL) && !ctx->Bar1Va &&
+                   len >= kActiveIpaSocProfile.gsiSize) {
             PVOID va = MmMapIoSpaceEx(desc->u.Memory.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (va) {
                 ctx->Bar1Va  = static_cast<PUCHAR>(va);
                 ctx->Bar1Pa  = desc->u.Memory.Start;
                 ctx->Bar1Len = len;
-                ctx->GsiVa   = (base == kGsiPhysBase) ? ctx->Bar1Va : (ctx->Bar1Va + kGsiOffsetInBar1);
+                ctx->GsiVa   = (base == kActiveIpaSocProfile.gsiPhysBase) ? ctx->Bar1Va : (ctx->Bar1Va + kActiveIpaSocProfile.gsiOffsetInBar1);
                 ctx->Gsi.SetGsiMmioBase(ctx->GsiVa);
                 SetFlag(ctx, EPIIPA_FLAG_BAR1_MAPPED);
             } else {
@@ -1314,8 +1315,8 @@ static NTSTATUS EvtDevicePrepareHardware(
     // Record static OCIMEM & IOVA parameters from DTS/INF.
     ctx->SmmuInfo.ociMemAddr   = ctx->OciMemAddr;
     ctx->SmmuInfo.ociMemSize   = ctx->OciMemSize;
-    ctx->SmmuInfo.iovaPoolBase = kIpaSmmuIovaPoolBase;
-    ctx->SmmuInfo.iovaPoolSize = kIpaSmmuIovaPoolSize;
+    ctx->SmmuInfo.iovaPoolBase = kActiveIpaSocProfile.smmuIovaPoolBase;
+    ctx->SmmuInfo.iovaPoolSize = kActiveIpaSocProfile.smmuIovaPoolSize;
 
     // Safe read-only MMUI metadata probe (never touches 0x15000000 APPS SMMU MMIO during PnP start/restart!).
     // Use explicit IOCTL_EPIIPA_AUDIT_SMMU ('epiipaprobe audit-smmu') if SMMU register audit is desired.
@@ -1485,8 +1486,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     DEVICE_CONTEXT* ctx = GetDeviceContext(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
-    ctx->IpaIrqInfo.gsiVector = kIpaIrqGsi;
-    ctx->GsiIrqInfo.gsiVector = kGsiIrqGsi;
+    ctx->IpaIrqInfo.gsiVector = kActiveIpaSocProfile.ipaIrqGsi;
+    ctx->GsiIrqInfo.gsiVector = kActiveIpaSocProfile.gsiIrqGsi;
     ctx->Fw.Init(device);
     ctx->Gsi.Init();
     ctx->PoFx.Init();

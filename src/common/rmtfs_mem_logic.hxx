@@ -9,13 +9,19 @@
 #include <string.h>
 
 #include "epirmtfsmem_ioctl.h"
+#include "modem_soc_profile.hxx"
 
 namespace epi::modem::rmtfs_mem {
 
-constexpr uint32_t kDefaultBufferSize = EPIRMTFSMEM_BUFFER_SIZE;     // 0x300000 (3 MiB)
-constexpr uint32_t kMaxChunkSize      = EPIRMTFSMEM_MAX_CHUNK_SIZE;  // 0x40000  (256 KiB)
-constexpr uint32_t kPageSize          = 0x1000U;                     // 4 KiB
-constexpr uint32_t kGuardPageBytes    = kPageSize;                   // 4 KiB lower + 4 KiB upper XPU guard
+static_assert(kActiveRmtfsSocProfile.bufferSize == EPIRMTFSMEM_BUFFER_SIZE,
+              "RmtfsSocProfile bufferSize must match EPIRMTFSMEM_BUFFER_SIZE");
+static_assert(kActiveRmtfsSocProfile.vmidCount >= 3U,
+              "Active SM7325 RMTFS profile provides HLOS, MSS_MSA, and NAV VMIDs");
+
+constexpr uint32_t kDefaultBufferSize = kActiveRmtfsSocProfile.bufferSize;     // 0x300000 (3 MiB)
+constexpr uint32_t kMaxChunkSize      = EPIRMTFSMEM_MAX_CHUNK_SIZE;            // 0x40000  (256 KiB)
+constexpr uint32_t kPageSize          = 0x1000U;                               // 4 KiB
+constexpr uint32_t kGuardPageBytes    = kActiveRmtfsSocProfile.guardPageSize;  // 4 KiB lower + 4 KiB upper XPU guard
 constexpr uint32_t kRawAllocSize      = kDefaultBufferSize + 2U * kGuardPageBytes;  // 0x302000
 constexpr uint64_t kMaxPhysAddr       = EPIRMTFSMEM_PHYS_MAX_ADDR;   // 0xFFFFFFFF (< 4 GiB)
 
@@ -54,9 +60,9 @@ static_assert(kQcomScmMpAssignParamId == 0x00001117U, "QCOM_SCM_MP_ASSIGN ParamI
 
 // Qualcomm EL2 VMIDs & stage-2 permission bits (Linux include/linux/firmware/qcom/qcom_scm.h)
 // spacewar.dts qcom,rmtfs_sharedmem@0 specifies `qcom,vm-nav-path`, requiring VMID_NAV (0x2B).
-constexpr uint32_t kVmidHlos   = 3U;     // VMID_HLOS
-constexpr uint32_t kVmidMssMsa = 15U;    // VMID_MSS_MSA (0x0F)
-constexpr uint32_t kVmidNav    = 0x2BU;  // VMID_NAV (43, qcom,vm-nav-path)
+constexpr uint32_t kVmidHlos   = kActiveRmtfsSocProfile.vmids[0];  // VMID_HLOS (3)
+constexpr uint32_t kVmidMssMsa = kActiveRmtfsSocProfile.vmids[1];  // VMID_MSS_MSA (15, 0x0F)
+constexpr uint32_t kVmidNav    = kActiveRmtfsSocProfile.vmids[2];  // VMID_NAV (0x2B, qcom,vm-nav-path)
 constexpr uint32_t kPermExec   = 1U;
 constexpr uint32_t kPermWrite  = 2U;
 constexpr uint32_t kPermRead   = 4U;
@@ -196,28 +202,19 @@ inline bool BuildAssignHlosToMss(uint64_t buf_pa, uint32_t buf_size, uint64_t de
     desc_out.mem_map[0].mem_addr = buf_pa;
     desc_out.mem_map[0].mem_size = static_cast<uint64_t>(buf_size);
 
-    // Strictly ascending source VMID list: { VMID_HLOS (3) }
-    desc_out.src_vmids[0] = kVmidHlos;
+    // Strictly ascending source VMID list: { VMID_HLOS }
+    desc_out.src_vmids[0] = kActiveRmtfsSocProfile.vmids[0];
 
-    // Strictly ascending destination VMID/perm list: { (3, RW), (15, RW) [, (0x2B, RW)] }
-    desc_out.dst_vmperms[0].vmid     = kVmidHlos;
-    desc_out.dst_vmperms[0].perm     = kPermRw;
-    desc_out.dst_vmperms[0].ctx      = 0ULL;
-    desc_out.dst_vmperms[0].ctx_size = 0U;
-    desc_out.dst_vmperms[0].reserved = 0U;
-    desc_out.dst_vmperms[1].vmid     = kVmidMssMsa;
-    desc_out.dst_vmperms[1].perm     = kPermRw;
-    desc_out.dst_vmperms[1].ctx      = 0ULL;
-    desc_out.dst_vmperms[1].ctx_size = 0U;
-    desc_out.dst_vmperms[1].reserved = 0U;
-    uint32_t dst_count = 2U;
-    if (include_nav) {
-        desc_out.dst_vmperms[2].vmid     = kVmidNav;
-        desc_out.dst_vmperms[2].perm     = kPermRw;
-        desc_out.dst_vmperms[2].ctx      = 0ULL;
-        desc_out.dst_vmperms[2].ctx_size = 0U;
-        desc_out.dst_vmperms[2].reserved = 0U;
-        dst_count = 3U;
+    // Strictly ascending destination VMID/perm list from active profile: { (HLOS, RW), (MSS_MSA, RW) [, (NAV, RW)] }
+    const uint32_t maxDst = (include_nav && kActiveRmtfsSocProfile.vmidCount >= 3U) ? kActiveRmtfsSocProfile.vmidCount : 2U;
+    uint32_t dst_count = 0U;
+    for (uint32_t i = 0U; i < maxDst; ++i) {
+        desc_out.dst_vmperms[i].vmid     = kActiveRmtfsSocProfile.vmids[i];
+        desc_out.dst_vmperms[i].perm     = kPermRw;
+        desc_out.dst_vmperms[i].ctx      = 0ULL;
+        desc_out.dst_vmperms[i].ctx_size = 0U;
+        desc_out.dst_vmperms[i].reserved = 0U;
+        ++dst_count;
     }
 
     smc_out.smc_id   = kQcomScmMpAssignSmcId;
@@ -246,17 +243,16 @@ inline bool BuildReclaimMssToHlos(uint64_t buf_pa, uint32_t buf_size, uint64_t d
     desc_out.mem_map[0].mem_addr = buf_pa;
     desc_out.mem_map[0].mem_size = static_cast<uint64_t>(buf_size);
 
-    // Strictly ascending source VMID list: { VMID_HLOS (3), VMID_MSS_MSA (15) [, VMID_NAV (0x2B)] }
-    desc_out.src_vmids[0] = kVmidHlos;
-    desc_out.src_vmids[1] = kVmidMssMsa;
-    uint32_t src_count = 2U;
-    if (include_nav) {
-        desc_out.src_vmids[2] = kVmidNav;
-        src_count = 3U;
+    // Strictly ascending source VMID list from active profile: { HLOS, MSS_MSA [, NAV] }
+    const uint32_t maxSrc = (include_nav && kActiveRmtfsSocProfile.vmidCount >= 3U) ? kActiveRmtfsSocProfile.vmidCount : 2U;
+    uint32_t src_count = 0U;
+    for (uint32_t i = 0U; i < maxSrc; ++i) {
+        desc_out.src_vmids[i] = kActiveRmtfsSocProfile.vmids[i];
+        ++src_count;
     }
 
-    // Destination VMID/perm list: { (VMID_HLOS (3), RWX=7) }
-    desc_out.dst_vmperms[0].vmid     = kVmidHlos;
+    // Destination VMID/perm list: { (VMID_HLOS, RWX=7) }
+    desc_out.dst_vmperms[0].vmid     = kActiveRmtfsSocProfile.vmids[0];
     desc_out.dst_vmperms[0].perm     = kPermRwx;
     desc_out.dst_vmperms[0].ctx      = 0ULL;
     desc_out.dst_vmperms[0].ctx_size = 0U;
