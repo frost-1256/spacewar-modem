@@ -21,7 +21,8 @@
 #define EPIIPA_USER_PATH         L"\\\\.\\EpiIpa"
 #define EPIIPA_MBB_CHILD_HWID    L"IPAB\\EPIMBB"
 #define EPIIPA_MBB_CHILD_COMPAT  L"IPAB\\EPIMBB_COMPAT"
-#define EPIIPA_DEFAULT_FW_PATH   L"\\??\\C:\\ProgramData\\spacewar-modem\\fw\\yupik_ipa_fws.elf"
+#define EPIIPA_DEFAULT_FW_PATH   L"\\SystemRoot\\System32\\drivers\\Firmware\\EpiModem\\yupik_ipa_fws.elf"
+#define EPIIPA_LEGACY_FW_PATH    L"\\??\\C:\\ProgramData\\spacewar-modem\\fw\\yupik_ipa_fws.elf"
 
 #define EPIIPA_ABI_VERSION       5U
 #define EPIIPA_DATA_IFACE_VER    1U

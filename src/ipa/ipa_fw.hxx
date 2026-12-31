@@ -89,10 +89,15 @@ public:
         }
 
         // 1. Read user-staged stock yupik_ipa_fws.elf into non-paged pool.
+        //    When the default path is used (no explicit registry override), fall back to the
+        //    legacy ProgramData path if the primary firmware path/file is not found.
         m_info.fwStep = EPIIPA_FW_STEP_FILE_READ;
         PUCHAR elfBuf = nullptr;
         uint32_t elfSize = 0U;
         NTSTATUS st = ReadFirmwareFile(fwPath, &elfBuf, &elfSize);
+        if (!NT_SUCCESS(st) && IsNotFoundStatus(st) && IsDefaultFirmwarePath(fwPath)) {
+            st = ReadFirmwareFile(EPIIPA_LEGACY_FW_PATH, &elfBuf, &elfSize);
+        }
         if (!NT_SUCCESS(st) || !elfBuf) {
             m_info.state = EPIIPA_FW_FILE_ERROR;
             m_info.lastNtStatus = static_cast<uint32_t>(st);
@@ -441,6 +446,19 @@ private:
         m_info.state = EPIIPA_FW_AUTHENTICATED;
         m_info.lastNtStatus = static_cast<uint32_t>(STATUS_SUCCESS);
         return STATUS_SUCCESS;
+    }
+
+    static bool IsNotFoundStatus(NTSTATUS st) noexcept {
+        return st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+
+    static bool IsDefaultFirmwarePath(PCWSTR path) noexcept {
+        if (!path || path[0] == L'\0') return true;
+        UNICODE_STRING uPath{};
+        UNICODE_STRING uDefault{};
+        RtlInitUnicodeString(&uPath, path);
+        RtlInitUnicodeString(&uDefault, EPIIPA_DEFAULT_FW_PATH);
+        return RtlEqualUnicodeString(&uPath, &uDefault, TRUE) != FALSE;
     }
 
     static NTSTATUS ReadFirmwareFile(PCWSTR path, PUCHAR* outBuf, uint32_t* outSize) noexcept {

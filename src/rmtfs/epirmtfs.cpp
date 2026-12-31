@@ -226,7 +226,16 @@ std::filesystem::path DefaultEfsDir() {
     const DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
     std::filesystem::path base =
         (n > 0 && n < MAX_PATH) ? std::filesystem::path(buf) : std::filesystem::path(L"C:\\ProgramData");
-    return base / L"spacewar-modem" / L"efs";
+    const std::filesystem::path primary = base / L"EpiModem" / L"efs";
+    const std::filesystem::path legacy = base / L"spacewar-modem" / L"efs";
+    std::error_code ec;
+    const bool primary_exists = std::filesystem::exists(primary, ec) && std::filesystem::is_directory(primary, ec);
+    ec.clear();
+    const bool legacy_exists = std::filesystem::exists(legacy, ec) && std::filesystem::is_directory(legacy, ec);
+    if (!primary_exists && legacy_exists) {
+        return legacy;
+    }
+    return primary;
 }
 
 bool ParseU64(const char* s, uint64_t& out) {
@@ -243,7 +252,7 @@ void PrintUsage() {
         "epirmtfs - Stage 0 Copy-on-Write QMI RMTFS (0x0E) EFS Server for spacewar (SM7325)\n"
         "\n"
         "Usage: epirmtfs [options]\n"
-        "  --efs-dir <path>      EFS root containing golden\\ and active\\ (default: %%ProgramData%%\\spacewar-modem\\efs)\n"
+        "  --efs-dir <path>      EFS root containing golden\\ and active\\ (default: %%ProgramData%%\\EpiModem\\efs, fallback: %%ProgramData%%\\spacewar-modem\\efs)\n"
         "  --instance <n>        QMI RMTFS server instance ID (default: 1)\n"
         "  --shared-pa <hex>     Override physical address (local bounce fallback; bypasses \\\\.\\EpiRmtfsMem)\n"
         "  --shared-size <hex>   Fallback shared buffer size in bytes (default: 0x300000 = 3 MiB)\n"

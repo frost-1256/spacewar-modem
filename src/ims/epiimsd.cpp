@@ -1833,6 +1833,22 @@ int64_t CurrentUnixUtcSec() {
                : 0;
 }
 
+bool FileExistsW(const std::wstring& path) {
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::wstring GetProgramDataDir() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring base(buf, n);
+        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+        if (!base.empty()) return base;
+    }
+    return L"C:\\ProgramData";
+}
+
 std::wstring ComputeSmsStorePath(const Options& opt) {
     if (!opt.log_path.empty()) {
         const std::wstring lw = Utf8ToWide(opt.log_path);
@@ -1842,8 +1858,15 @@ std::wstring ComputeSmsStorePath(const Options& opt) {
         }
         return L"sms_store.jsonl";
     }
-    CreateDirectoryW(L"C:\\ProgramData\\spacewar-modem", nullptr);
-    return L"C:\\ProgramData\\spacewar-modem\\sms_store.jsonl";
+    const std::wstring pd = GetProgramDataDir();
+    const std::wstring primary_dir = pd + L"\\EpiModem";
+    const std::wstring primary_store = primary_dir + L"\\sms_store.jsonl";
+    const std::wstring legacy_store = pd + L"\\spacewar-modem\\sms_store.jsonl";
+    if (!FileExistsW(primary_store) && FileExistsW(legacy_store)) {
+        return legacy_store;
+    }
+    CreateDirectoryW(primary_dir.c_str(), nullptr);
+    return primary_store;
 }
 
 void LoadSmsStoreFromDisk(const std::wstring& path) {

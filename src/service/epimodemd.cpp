@@ -55,7 +55,8 @@ HANDLE g_job = nullptr;
 FILE* g_log = nullptr;
 CRITICAL_SECTION g_log_cs;
 bool g_console_mode = false;
-std::wstring g_base_dir;
+std::wstring g_exe_dir;
+std::wstring g_data_dir;
 
 void LogMsg(const char* fmt, ...) {
     EnterCriticalSection(&g_log_cs);
@@ -114,7 +115,7 @@ bool SleepInterruptible(DWORD ms) {
 std::wstring GetExeDirectory() {
     wchar_t buf[MAX_PATH] = {};
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return L"C:\\ProgramData\\spacewar-modem";
+    if (n == 0 || n >= MAX_PATH) return L"C:\\Program Files\\EpiModem";
     std::wstring path(buf, n);
     size_t pos = path.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
@@ -123,6 +124,33 @@ std::wstring GetExeDirectory() {
 bool FileExistsW(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool DirExistsW(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring GetProgramDataDir() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring base(buf, n);
+        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+        if (!base.empty()) return base;
+    }
+    return L"C:\\ProgramData";
+}
+
+std::wstring ResolveDataDir() {
+    const std::wstring pd = GetProgramDataDir();
+    const std::wstring primary_dir = pd + L"\\EpiModem";
+    const std::wstring legacy_dir = pd + L"\\spacewar-modem";
+    if (!DirExistsW(primary_dir + L"\\efs") && DirExistsW(legacy_dir + L"\\efs")) {
+        return legacy_dir;
+    }
+    CreateDirectoryW(primary_dir.c_str(), nullptr);
+    return primary_dir;
 }
 
 // Re-arm AMSS ConfigFlags = 1 in HKLM (setting bit 0 CONFIGFLAG_DISABLED, preserving other bits)
@@ -290,7 +318,7 @@ bool StartChild(ChildProc& c) {
     const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
     BOOL ok = CreateProcessW(nullptr, &mutable_cmd[0], nullptr, nullptr,
                              (hlog != INVALID_HANDLE_VALUE) ? TRUE : FALSE,
-                             flags, nullptr, g_base_dir.c_str(), &si, &pi);
+                             flags, nullptr, g_data_dir.c_str(), &si, &pi);
     if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
     if (!ok) {
         LogMsg("ERROR: CreateProcess(%ls) failed err=%lu", c.name.c_str(), GetLastError());
@@ -361,7 +389,7 @@ bool RunToolSync(const std::wstring& cmdline, DWORD timeout_ms, DWORD& exit_code
     std::wstring mutable_cmd = cmdline;
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, &mutable_cmd[0], nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, g_base_dir.c_str(), &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, g_data_dir.c_str(), &si, &pi);
     if (!ok) {
         LogMsg("ERROR: RunToolSync failed err=%lu cmd=%ls", GetLastError(), cmdline.c_str());
         return false;
@@ -486,11 +514,12 @@ void RefreshWwanSvc() {
 }
 
 void RunModemSupervisor() {
-    g_base_dir = GetExeDirectory();
-    std::wstring log_path = g_base_dir + L"\\epimodemd.log";
+    g_exe_dir = GetExeDirectory();
+    g_data_dir = ResolveDataDir();
+    std::wstring log_path = g_data_dir + L"\\epimodemd.log";
     g_log = _wfsopen(log_path.c_str(), L"wb", _SH_DENYNO);
 
-    LogMsg("epimodemd starting (base=%ls)", g_base_dir.c_str());
+    LogMsg("epimodemd starting (exe_dir=%ls, data_dir=%ls)", g_exe_dir.c_str(), g_data_dir.c_str());
 
     g_job = CreateJobObjectW(nullptr, nullptr);
     if (!g_job) {
@@ -520,15 +549,15 @@ void RunModemSupervisor() {
         return;
     }
 
-    const std::wstring ipa_probe = g_base_dir + L"\\epiipaprobe.exe";
-    const std::wstring rmtfs_exe = g_base_dir + L"\\epirmtfs.exe";
-    const std::wstring ipaqmi_exe = g_base_dir + L"\\epiipaqmi.exe";
-    const std::wstring imsd_exe = g_base_dir + L"\\epiimsd.exe";
-    const std::wstring modem_probe = g_base_dir + L"\\epimodemprobe.exe";
-    const std::wstring efs_dir = g_base_dir + L"\\efs";
+    const std::wstring ipa_probe = g_exe_dir + L"\\epiipaprobe.exe";
+    const std::wstring rmtfs_exe = g_exe_dir + L"\\epirmtfs.exe";
+    const std::wstring ipaqmi_exe = g_exe_dir + L"\\epiipaqmi.exe";
+    const std::wstring imsd_exe = g_exe_dir + L"\\epiimsd.exe";
+    const std::wstring modem_probe = g_exe_dir + L"\\epimodemprobe.exe";
+    const std::wstring efs_dir = g_data_dir + L"\\efs";
 
     if (!FileExistsW(ipa_probe) || !FileExistsW(rmtfs_exe) || !FileExistsW(ipaqmi_exe)) {
-        LogMsg("ERROR: Missing required binaries in %ls", g_base_dir.c_str());
+        LogMsg("ERROR: Missing required binaries in %ls", g_exe_dir.c_str());
         CloseHandle(g_job);
         g_job = nullptr;
         ReportServiceStatus(SERVICE_STOPPED, ERROR_FILE_NOT_FOUND);
@@ -543,7 +572,7 @@ void RunModemSupervisor() {
     rmtfs.cmdline = L"\"" + rmtfs_exe + L"\" --efs-dir \"" + efs_dir +
                     L"\" --require-kernel-mem --assign-mss --ready-event \"" + kRmtfsReadyEvt +
                     L"\" --stop-event \"" + kRmtfsStopEvt + L"\"";
-    rmtfs.log_path = g_base_dir + L"\\epirmtfs.log";
+    rmtfs.log_path = g_data_dir + L"\\epirmtfs.log";
 
     ChildProc ipaqmi{};
     ipaqmi.name = L"epiipaqmi";
@@ -551,7 +580,7 @@ void RunModemSupervisor() {
     ipaqmi.stop_event  = CreateEventW(nullptr, TRUE, FALSE, kIpaQmiStopEvt);
     ipaqmi.cmdline = L"\"" + ipaqmi_exe + L"\" --ready-event \"" + kIpaQmiReadyEvt +
                      L"\" --stop-event \"" + kIpaQmiStopEvt + L"\"";
-    ipaqmi.log_path = g_base_dir + L"\\epiipaqmi.log";
+    ipaqmi.log_path = g_data_dir + L"\\epiipaqmi.log";
 
     ChildProc imsd{};
     const bool has_imsd = FileExistsW(imsd_exe);
@@ -559,7 +588,7 @@ void RunModemSupervisor() {
         imsd.name = L"epiimsd";
         imsd.stop_event = CreateEventW(nullptr, TRUE, FALSE, kImsdStopEvt);
         imsd.cmdline = L"\"" + imsd_exe + L"\" --sub 0 --stop-event \"" + kImsdStopEvt + L"\"";
-        imsd.log_path = g_base_dir + L"\\epiimsd.log";
+        imsd.log_path = g_data_dir + L"\\epiimsd.log";
     }
 
     // Report RUNNING early so Windows boot does not stall waiting on modem RF attach.
