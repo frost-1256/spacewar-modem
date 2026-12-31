@@ -66,6 +66,7 @@ struct DEVICE_CONTEXT {
     BOOLEAN Stopping;
     BOOLEAN DrainActive;
     BOOLEAN PollPending;
+    BOOLEAN WmsPending;
 
     // NonPagedPool-allocated engine + fragment queues (keeps DEVICE_CONTEXT tiny).
     MBB_RUNTIME* Rt;
@@ -339,7 +340,7 @@ static void EnqueueOutgoingFragment(_Inout_ DEVICE_CONTEXT* ctx,
 
 static void DrainPendingIndications(_In_ DEVICE_CONTEXT* ctx) noexcept {
     if (!ctx || !ctx->Rt) return;
-    for (unsigned indIdx = 0u; indIdx < 8u && ctx->Rt->Engine.HasPendingIndication(); ++indIdx) {
+    for (unsigned indIdx = 0u; indIdx < 24u && ctx->Rt->Engine.HasPendingIndication(); ++indIdx) {
         size_t indLen = 0u;
         if (ctx->Rt->Engine.PopPendingIndication(ctx->Rt->ResponseScratch,
                                                  sizeof(ctx->Rt->ResponseScratch),
@@ -353,6 +354,20 @@ static void DrainPendingIndications(_In_ DEVICE_CONTEXT* ctx) noexcept {
                 });
         }
     }
+}
+
+static void OnWmsIndicationReady(_In_opt_ void* cbCtx) noexcept {
+    DEVICE_CONTEXT* ctx = static_cast<DEVICE_CONTEXT*>(cbCtx);
+    if (!ctx || !ctx->Rt) return;
+
+    WdfSpinLockAcquire(ctx->QueueLock);
+    if (!ctx->Stopping) {
+        ctx->WmsPending = TRUE;
+        if (!ctx->DrainActive) {
+            WdfWorkItemEnqueue(ctx->WorkItem);
+        }
+    }
+    WdfSpinLockRelease(ctx->QueueLock);
 }
 
 static VOID EvtPollTimer(_In_ WDFTIMER timer) {
@@ -388,17 +403,23 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
     for (;;) {
         uint32_t fragLen = 0u;
         uint8_t* fragBuf = nullptr;
+        BOOLEAN doWms = FALSE;
         BOOLEAN doPoll = FALSE;
 
         WdfSpinLockAcquire(ctx->QueueLock);
         if (ctx->Stopping) {
             ctx->DrainActive = FALSE;
             ctx->PollPending = FALSE;
+            ctx->WmsPending = FALSE;
             WdfSpinLockRelease(ctx->QueueLock);
             return;
         }
         if (ctx->InCount == 0u) {
-            if (ctx->PollPending) {
+            if (ctx->WmsPending) {
+                ctx->WmsPending = FALSE;
+                doWms = TRUE;
+                WdfSpinLockRelease(ctx->QueueLock);
+            } else if (ctx->PollPending) {
                 ctx->PollPending = FALSE;
                 doPoll = TRUE;
                 WdfSpinLockRelease(ctx->QueueLock);
@@ -417,6 +438,17 @@ static VOID EvtMbimWorkItem(_In_ WDFWORKITEM workItem) {
             ctx->InHead = static_cast<uint32_t>((ctx->InHead + 1u) % kInFragQueueDepth);
             --ctx->InCount;
             WdfSpinLockRelease(ctx->QueueLock);
+        }
+
+        if (doWms) {
+            if (ctx->Rt->Engine.ProcessWmsIndications()) {
+                DrainPendingIndications(ctx);
+                const mbim_map::EngineDiag& d = ctx->Rt->Engine.Diagnostics();
+                WriteDiagDword(L"IndQueued", d.ind_queued);
+                WriteDiagDword(L"WmsIndCnt", ctx->Rt->Ipcr.WmsIndCount());
+                WriteDiagDword(L"WmsIndDrop", ctx->Rt->Ipcr.WmsIndDropped());
+            }
+            continue;
         }
 
         if (doPoll) {
@@ -732,7 +764,12 @@ static NTSTATUS EvtDevicePrepareHardware(_In_ WDFDEVICE device,
     ctx->Stopping = FALSE;
     ctx->DrainActive = FALSE;
     ctx->PollPending = FALSE;
+    ctx->WmsPending = FALSE;
     WdfSpinLockRelease(ctx->QueueLock);
+
+    if (ctx->Rt) {
+        ctx->Rt->Ipcr.SetWmsIndicationCallback(OnWmsIndicationReady, ctx);
+    }
 
     if (ctx->PollTimer) {
         WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(3000));
@@ -767,9 +804,14 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE device,
     WdfSpinLockAcquire(ctx->QueueLock);
     ctx->Stopping = TRUE;
     ctx->PollPending = FALSE;
+    ctx->WmsPending = FALSE;
     ctx->InHead = ctx->InTail = ctx->InCount = 0u;
     ctx->OutHead = ctx->OutTail = ctx->OutCount = 0u;
     WdfSpinLockRelease(ctx->QueueLock);
+
+    if (ctx->Rt) {
+        ctx->Rt->Ipcr.SetWmsIndicationCallback(nullptr, nullptr);
+    }
 
     if (ctx->PollTimer) {
         (void)WdfTimerStop(ctx->PollTimer, TRUE);
@@ -838,6 +880,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER driver, _Inout_ PWDFDEVICE_INI
         ctx->Rt = nullptr;
         return st;
     }
+    ctx->Rt->Ipcr.SetWmsIndicationCallback(OnWmsIndicationReady, ctx);
     ctx->Rt->Engine.SetSessionCallback(OnSessionStateChanged, ctx);
 
     WDF_WORKITEM_CONFIG wiCfg{};

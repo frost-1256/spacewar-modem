@@ -169,10 +169,22 @@ public:
 
     void Close() noexcept {
         if (!m_lock || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+        SetWmsIndicationCallback(nullptr, nullptr);
         WdfWaitLockAcquire(m_lock, nullptr);
         CloseAllPortsLocked();
         CloseIfaceTargetLocked();
         WdfWaitLockRelease(m_lock);
+    }
+
+    using WmsIndReadyCallback = void (*)(void* ctx) noexcept;
+
+    void SetWmsIndicationCallback(WmsIndReadyCallback cb, void* ctx) noexcept {
+        if (!m_lock) return;
+        KIRQL oldIrql = PASSIVE_LEVEL;
+        KeAcquireSpinLock(&m_ports[kPortWms].rx_lock, &oldIrql);
+        m_wms_ind_cb = cb;
+        m_wms_ind_ctx = ctx;
+        KeReleaseSpinLock(&m_ports[kPortWms].rx_lock, oldIrql);
     }
 
     void InvalidateCache() noexcept {
@@ -192,8 +204,8 @@ public:
                     const uint8_t* req, size_t req_len,
                     uint8_t* resp, size_t resp_cap, size_t& resp_len, uint32_t timeout_ms) noexcept override {
         // Dedicated IPC Router ports for WDS IPv4/IPv6 (slots 1..4) so dual-stack sessions coexist
-        // cleanly and NEVER alias onto the control port (slot 0).
-        if (scope_id >= (kMaxPorts - 1u)) {
+        // cleanly and NEVER alias onto the control port (slot 0) or WMS port (slot 5).
+        if (scope_id >= kWdsScopeCount) {
             resp_len = 0u;
             m_fail_stage = 0x10u;
             m_fail_svc = service_id;
@@ -204,6 +216,35 @@ public:
         }
         const size_t portIdx = 1u + static_cast<size_t>(scope_id);
         return CallOnPort(portIdx, service_id, msg_id, req, req_len, resp, resp_cap, resp_len, timeout_ms);
+    }
+
+    bool CallWms(uint16_t msg_id, const uint8_t* req, size_t req_len,
+                 uint8_t* resp, size_t resp_cap, size_t& resp_len, uint32_t timeout_ms) noexcept override {
+        return CallOnPort(kPortWms, mbim_map::qmi_k::kSvcWms, msg_id, req, req_len,
+                          resp, resp_cap, resp_len, timeout_ms);
+    }
+
+    bool PopWmsIndication(uint8_t* out, size_t out_cap, size_t& out_len) noexcept override {
+        out_len = 0u;
+        if (!m_lock || !out || out_cap == 0u) return false;
+        KIRQL oldIrql = PASSIVE_LEVEL;
+        KeAcquireSpinLock(&m_ports[kPortWms].rx_lock, &oldIrql);
+        if (m_wms_ind_count == 0u) {
+            KeReleaseSpinLock(&m_ports[kPortWms].rx_lock, oldIrql);
+            return false;
+        }
+        const WmsIndSlot& slot = m_wms_ind_ring[m_wms_ind_head];
+        const uint32_t n = slot.len;
+        const bool fits = (n <= out_cap);
+        if (fits) {
+            memcpy(out, slot.data, n);
+        }
+        m_wms_ind_head = static_cast<uint32_t>((m_wms_ind_head + 1u) % kMaxWmsInds);
+        --m_wms_ind_count;
+        KeReleaseSpinLock(&m_ports[kPortWms].rx_lock, oldIrql);
+        if (!fits) return false;
+        out_len = n;
+        return true;
     }
 
     void SleepMs(uint32_t ms) noexcept override {
@@ -226,6 +267,8 @@ public:
     ULONG RxTotal() const noexcept { return static_cast<ULONG>(InterlockedCompareExchange(&m_rx_total, 0L, 0L)); }
     ULONG RxMismatch() const noexcept { return m_rx_mismatch; }
     ULONG LastDropInfo() const noexcept { return m_last_drop; }
+    ULONG WmsIndCount() const noexcept { return static_cast<ULONG>(InterlockedCompareExchange(&m_wms_ind_total, 0L, 0L)); }
+    ULONG WmsIndDropped() const noexcept { return static_cast<ULONG>(InterlockedCompareExchange(&m_wms_ind_dropped, 0L, 0L)); }
 
 private:
     struct ServiceCacheEntry {
@@ -259,8 +302,17 @@ private:
         RxSlot rx_ring[kIpcrRxRingDepth];
     };
 
-    static constexpr size_t kCacheSlots = 8u;
-    static constexpr size_t kMaxPorts   = 5u;  // 0=ctrl, 1..4=WDS scoped (sid 0/1 x v4/v6)
+    static constexpr size_t kCacheSlots     = 8u;
+    static constexpr size_t kWdsScopeCount  = 4u;   // slots 1..4 = WDS scoped (sid 0/1 x v4/v6)
+    static constexpr size_t kPortWms        = 5u;   // slot 5 = persistent WMS (0x05) + indications
+    static constexpr size_t kMaxPorts       = 6u;   // 0=ctrl, 1..4=WDS scoped, 5=WMS
+    static constexpr size_t kMaxWmsInds     = 8u;
+    static constexpr size_t kWmsIndMaxBytes = 1024u;
+
+    struct WmsIndSlot {
+        uint32_t len;
+        uint8_t data[kWmsIndMaxBytes];
+    };
 
     static void NTAPI StaticRxCb(void* ipc_handle, void* cb_data, void* pkt_list,
                                  const IPCR_ADDR* src_addr, uint32_t payload_len,
@@ -309,6 +361,42 @@ private:
         }
 
         if (copyLen > 0u && src_addr != nullptr && payload_len <= kIpcrMaxPayload) {
+            if (ps->port_idx == kPortWms &&
+                copyLen >= mbim_map::qmi_k::kHeaderSize &&
+                ps->rx_staging[0u] == mbim_map::qmi_k::kFlagIndication) {
+                // Separate unsolicited QMI WMS indications into dedicated FIFO ring so
+                // CallOnPort() never discards them while matching synchronous responses.
+                WmsIndReadyCallback indCb = nullptr;
+                void* indCtx = nullptr;
+                KIRQL oldIrql = PASSIVE_LEVEL;
+                KeAcquireSpinLock(&ps->rx_lock, &oldIrql);
+                if (copyLen <= kWmsIndMaxBytes) {
+                    if (m_wms_ind_count >= kMaxWmsInds) {
+                        m_wms_ind_head = static_cast<uint32_t>((m_wms_ind_head + 1u) % kMaxWmsInds);
+                        --m_wms_ind_count;
+                        InterlockedIncrement(&m_wms_ind_dropped);
+                    }
+                    WmsIndSlot& dst = m_wms_ind_ring[m_wms_ind_tail];
+                    dst.len = copyLen;
+                    memcpy(dst.data, ps->rx_staging, copyLen);
+                    m_wms_ind_tail = static_cast<uint32_t>((m_wms_ind_tail + 1u) % kMaxWmsInds);
+                    ++m_wms_ind_count;
+                    InterlockedIncrement(&m_wms_ind_total);
+                    indCb = m_wms_ind_cb;
+                    indCtx = m_wms_ind_ctx;
+                } else {
+                    InterlockedIncrement(&m_wms_ind_dropped);
+                }
+                KeReleaseSpinLock(&ps->rx_lock, oldIrql);
+                if (canWait) {
+                    KeReleaseMutex(&ps->rx_cb_mutex, FALSE);
+                }
+                if (indCb) {
+                    indCb(indCtx);
+                }
+                return;
+            }
+
             KIRQL oldIrql = PASSIVE_LEVEL;
             KeAcquireSpinLock(&ps->rx_lock, &oldIrql);
             if (ps->rx_count >= kIpcrRxRingDepth) {
@@ -505,6 +593,9 @@ private:
         KIRQL oldIrql = PASSIVE_LEVEL;
         KeAcquireSpinLock(&ps.rx_lock, &oldIrql);
         ps.rx_head = ps.rx_tail = ps.rx_count = 0u;
+        if (portIdx == kPortWms) {
+            m_wms_ind_head = m_wms_ind_tail = m_wms_ind_count = 0u;
+        }
         KeClearEvent(&ps.rx_event);
         KeReleaseSpinLock(&ps.rx_lock, oldIrql);
         KeClearEvent(&ps.tx_resume_event);
@@ -551,6 +642,9 @@ private:
         KIRQL oldIrql = PASSIVE_LEVEL;
         KeAcquireSpinLock(&ps.rx_lock, &oldIrql);
         ps.rx_head = ps.rx_tail = ps.rx_count = 0u;
+        if (portIdx == kPortWms) {
+            m_wms_ind_head = m_wms_ind_tail = m_wms_ind_count = 0u;
+        }
         KeClearEvent(&ps.rx_event);
         KeReleaseSpinLock(&ps.rx_lock, oldIrql);
     }
@@ -728,6 +822,15 @@ private:
     PortSlot m_ports[kMaxPorts] = {};
     ServiceCacheEntry m_cache[kCacheSlots] = {};
     IPCR_SERVER_INFO m_find_entries[kIpcrFindCap] = {};
+
+    WmsIndReadyCallback m_wms_ind_cb = nullptr;
+    void* m_wms_ind_ctx = nullptr;
+    uint32_t m_wms_ind_head = 0u;
+    uint32_t m_wms_ind_tail = 0u;
+    uint32_t m_wms_ind_count = 0u;
+    mutable volatile LONG m_wms_ind_total = 0L;
+    mutable volatile LONG m_wms_ind_dropped = 0L;
+    WmsIndSlot m_wms_ind_ring[kMaxWmsInds] = {};
 
     ULONG m_fail_stage = 0u;
     NTSTATUS m_fail_nt = STATUS_SUCCESS;

@@ -182,8 +182,12 @@ constexpr uint32_t kIpConfiguration = 15u;
 constexpr uint32_t kDeviceServices = 16u;
 constexpr uint32_t kDeviceServiceSubscribeList = 19u;
 
-// SMS
+// SMS ({533fbeeb-14fe-4467-9f90-33a223e56c3f})
 constexpr uint32_t kSmsConfiguration = 1u;
+constexpr uint32_t kSmsRead = 2u;
+constexpr uint32_t kSmsSend = 3u;
+constexpr uint32_t kSmsDelete = 4u;
+constexpr uint32_t kSmsMessageStoreStatus = 5u;
 
 // MS Basic Connect Extensions
 constexpr uint32_t kMsSysCaps = 5u;
@@ -315,6 +319,7 @@ constexpr uint16_t kResultSuccess = 0x0000u;
 constexpr uint32_t kSvcWds = 0x0001u;
 constexpr uint32_t kSvcDms = 0x0002u;
 constexpr uint32_t kSvcNas = 0x0003u;
+constexpr uint32_t kSvcWms = 0x0005u;
 constexpr uint32_t kSvcUim = 0x000Bu;
 constexpr uint32_t kSvcWda = 0x001Au;
 constexpr uint32_t kSvcDsd = 0x002Au;
@@ -340,7 +345,35 @@ constexpr uint16_t kNasInitiateNetworkRegister = 0x0022u; // Binary-verified lib
 constexpr uint16_t kNasGetServingSystem = 0x0024u;
 constexpr uint16_t kNasGetHomeNetwork = 0x0025u;
 constexpr uint16_t kNasBindSubscription = 0x0045u;  // Binary-verified libqmiservices.so: TLV 0x01 u8 (0=Primary, 1=Secondary)
+constexpr uint16_t kNasGetSysInfo = 0x004Du;
 constexpr uint16_t kNasGetSignalInfo = 0x004Fu;
+
+// WMS (0x05) — binary-verified SM7325 libqmiservices.so & libqcrilNr.so
+constexpr uint16_t kWmsSetEventReport = 0x0001u;
+constexpr uint16_t kWmsRawSend = 0x0020u;
+constexpr uint16_t kWmsRawRead = 0x0022u;
+constexpr uint16_t kWmsModifyTag = 0x0023u;
+constexpr uint16_t kWmsDelete = 0x0024u;
+constexpr uint16_t kWmsListMessages = 0x0031u;
+constexpr uint16_t kWmsSetRoutes = 0x0032u;
+constexpr uint16_t kWmsGetRoutes = 0x0033u;
+constexpr uint16_t kWmsGetSmscAddress = 0x0034u;
+constexpr uint16_t kWmsSetSmscAddress = 0x0035u;
+constexpr uint16_t kWmsGetStoreMaxSize = 0x0036u;
+constexpr uint16_t kWmsSendAck = 0x0037u;
+constexpr uint16_t kWmsSetPrimaryClient = 0x0045u;
+constexpr uint16_t kWmsGetServiceReadyStatus = 0x004Au;
+constexpr uint16_t kWmsBindSubscription = 0x004Cu;
+
+constexpr uint8_t kWmsStorageUim = 0u;
+constexpr uint8_t kWmsStorageNv = 1u;
+constexpr uint8_t kWmsStorageNone = 0xFFu;
+constexpr uint8_t kWmsModeGw = 1u;
+constexpr uint8_t kWmsFormatGwPp = 6u;
+constexpr uint8_t kWmsTagMtRead = 0u;
+constexpr uint8_t kWmsTagMtNotRead = 1u;
+constexpr uint8_t kWmsTagMoSent = 2u;
+constexpr uint8_t kWmsTagMoNotSent = 3u;
 
 constexpr uint16_t kDsdGetSystemStatus = 0x0024u;
 constexpr uint16_t kDsdSwitchDds = 0x004Eu;       // Binary-verified libqcrilNr.so 0xe291f8: TLV 0x01 u32 (1=Pri,2=Sec), TLV 0x10 u32 (0=Permanent)
@@ -756,6 +789,20 @@ public:
         return Call(service_id, msg_id, req, req_len, resp, resp_cap, resp_len, timeout_ms);
     }
 
+    // Dedicated persistent WMS (0x05) port call (preserves primary-client state & indications).
+    virtual bool CallWms(uint16_t msg_id, const uint8_t* req, size_t req_len,
+                         uint8_t* resp, size_t resp_cap, size_t& resp_len, uint32_t timeout_ms) noexcept {
+        return Call(qmi_k::kSvcWms, msg_id, req, req_len, resp, resp_cap, resp_len, timeout_ms);
+    }
+
+    // Non-blocking pop of one queued QMI WMS indication (flags == 0x04).
+    virtual bool PopWmsIndication(uint8_t* out, size_t out_cap, size_t& out_len) noexcept {
+        (void)out;
+        (void)out_cap;
+        out_len = 0u;
+        return false;
+    }
+
     // Bounded wait used between DMS operating mode transitions (5->1->0). No-op in host tests.
     virtual void SleepMs(uint32_t ms) noexcept { (void)ms; }
 
@@ -1169,6 +1216,13 @@ public:
         m_last_ind_home_ok = false;
         m_last_ind_op_mode = 0xFFu;
         m_pending_ind_mask = 0u;
+        m_available_data_classes = data_class::kNone;
+        m_highest_data_class = data_class::kNone;
+        m_wms_initialized = false;
+        m_wms_storage = qmi_k::kWmsStorageUim;
+        m_pending_sms_head = 0u;
+        m_pending_sms_tail = 0u;
+        m_pending_sms_count = 0u;
         m_last_imei[0] = '\0';
         WipeAttachCache();
         m_diag = EngineDiag{};
@@ -1186,9 +1240,84 @@ public:
     uint8_t ActiveLogicalSlot() const noexcept { return m_active_logical_slot; }
     bool IsSlotMappingUnknown() const noexcept { return m_slot_mapping_unknown; }
     const EngineDiag& Diagnostics() const noexcept { return m_diag; }
-    bool HasPendingIndication() const noexcept { return m_opened && m_pending_ind_mask != 0u; }
+    bool HasPendingIndication() const noexcept {
+        return m_opened && (m_pending_ind_mask != 0u || m_pending_sms_count > 0u);
+    }
     const SessionState& GetSession(uint32_t id) const noexcept {
         return m_sessions[id < kMaxSessions ? id : 0u];
+    }
+
+    // Drains queued unsolicited QMI WMS_EVENT_REPORT_IND (0x0001) frames into MBIM SMS indications.
+    bool ProcessWmsIndications() noexcept {
+        if (!m_opened) return false;
+        bool queued_any = false;
+        for (unsigned iter = 0u; iter < 8u; ++iter) {
+            size_t ind_len = 0u;
+            if (!m_qmi.PopWmsIndication(m_wms_ind_buf, sizeof(m_wms_ind_buf), ind_len)) {
+                break;
+            }
+            QmiHeader hdr{};
+            if (!QmiValidateAndParseHeader(m_wms_ind_buf, ind_len, hdr)) continue;
+            if (hdr.flags != qmi_k::kFlagIndication || hdr.msg_id != qmi_k::kWmsSetEventReport) continue;
+
+            QmiTlv t11{};
+            if (QmiFindTlv(m_wms_ind_buf, ind_len, 0x11u, t11) && t11.len >= 8u) {
+                // transfer_route_mt_message: { u8 ack_ind, u32 txn_id LE, u8 format, u16 raw_len LE, u8 raw[] }
+                const uint8_t ack_ind = t11.data[0u];
+                const uint32_t wms_txn = LoadU32(t11.data + 1u);
+                const uint8_t fmt = t11.data[5u];
+                const uint16_t raw_len = LoadU16(t11.data + 6u);
+                if (static_cast<size_t>(raw_len) <= static_cast<size_t>(t11.len - 8u)) {
+                    if (ack_ind == 0u) {
+                        QmiBuilder aqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsSendAck);
+                        uint8_t ack_buf[6];
+                        StoreU32(ack_buf + 0u, wms_txn);
+                        ack_buf[4u] = 1u;  // WCDMA/3GPP protocol
+                        ack_buf[5u] = (fmt == qmi_k::kWmsFormatGwPp) ? 1u : 0u;
+                        aqb.AddTlv(0x01u, ack_buf, sizeof(ack_buf));
+                        (void)CallWmsOk(qmi_k::kWmsSendAck, aqb);
+                    }
+                    if (fmt == qmi_k::kWmsFormatGwPp && raw_len > 0u && raw_len <= kMaxSmsPduBytes) {
+                        PushPendingSmsRead(0u, 0u /* New */, t11.data + 8u, raw_len);
+                        queued_any = true;
+                    }
+                }
+                continue;
+            }
+
+            QmiTlv t10{};
+            if (QmiFindTlv(m_wms_ind_buf, ind_len, 0x10u, t10) && t10.len >= 5u) {
+                // mt_message: { u8 storage_type, u32 memory_index LE }
+                const uint8_t storage = t10.data[0u];
+                const uint32_t mem_idx = LoadU32(t10.data + 1u);
+                if (mem_idx == 0xFFFFFFFFu) continue;
+
+                QmiBuilder rqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsRawRead);
+                uint8_t id_buf[5];
+                id_buf[0u] = storage;
+                StoreU32(id_buf + 1u, mem_idx);
+                rqb.AddTlv(0x01u, id_buf, sizeof(id_buf));
+                rqb.AddU8(0x10u, qmi_k::kWmsModeGw);
+                size_t rlen = 0u;
+                uint16_t res = 1u, err = 3u;
+                if (CallWms(qmi_k::kWmsRawRead, rqb, rlen, res, err) && res == 0u) {
+                    QmiTlv rt{};
+                    if (QmiFindTlv(m_resp, rlen, 0x01u, rt) && rt.len >= 4u) {
+                        const uint8_t tag = rt.data[0u];
+                        const uint8_t fmt = rt.data[1u];
+                        const uint16_t raw_len = LoadU16(rt.data + 2u);
+                        if (fmt == qmi_k::kWmsFormatGwPp && raw_len > 0u &&
+                            raw_len <= kMaxSmsPduBytes &&
+                            static_cast<size_t>(raw_len) <= static_cast<size_t>(rt.len - 4u)) {
+                            PushPendingSmsRead(mem_idx + 1u, MapQmiTagToMbimStatus(tag), rt.data + 4u, raw_len);
+                            PushPendingSmsStoreStatus(0x02u /* NewMessage */, mem_idx + 1u);
+                            queued_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        return queued_any || HasPendingIndication();
     }
 
     // Periodic passive-level poll (serialized on single MBIM worker thread):
@@ -1197,6 +1326,8 @@ public:
     // MBIM_INDICATE_STATUS frames so WwanSvc / Windows Settings stay live without restarting.
     bool PollUnsolicitedUpdates() noexcept {
         if (!m_opened || m_slot_mapping_unknown) return false;
+
+        (void)ProcessWmsIndications();
 
         uint8_t op_mode = 0xFFu;
         if (FetchDmsOpMode(op_mode)) {
@@ -1236,7 +1367,8 @@ public:
     // Pops and serializes one queued unsolicited MBIM_INDICATE_STATUS frame (if any).
     bool PopPendingIndication(uint8_t* out_buf, size_t out_cap, size_t& out_len) noexcept {
         out_len = 0;
-        if (!m_opened || !out_buf || out_cap < kIndicateHeaderSize || m_pending_ind_mask == 0u) {
+        if (!m_opened || !out_buf || out_cap < kIndicateHeaderSize ||
+            (m_pending_ind_mask == 0u && m_pending_sms_count == 0u)) {
             return false;
         }
         uint8_t* dst = out_buf + kIndicateHeaderSize;
@@ -1299,6 +1431,42 @@ public:
             return false;
         }
         m_pending_ind_mask = 0u;
+        if (m_pending_sms_count > 0u) {
+            const PendingSmsInd& item = m_pending_sms[m_pending_sms_head];
+            const bool is_store = item.is_store_status;
+            const uint32_t msg_idx = item.msg_index;
+            const uint32_t flag_or_st = item.flag_or_status;
+            const uint32_t pdu_len = item.pdu_len;
+            const uint8_t* pdu = item.pdu;
+            bool ok = false;
+            if (is_store) {
+                InfoBufWriter w(dst, dst_cap, 8u);
+                w.PutU32(0u, flag_or_st);
+                w.PutU32(4u, msg_idx);
+                if (w.Ok()) {
+                    ok = WriteIndicate(kUuidSms, cid::kSmsMessageStoreStatus, dst, w.Size(), out_buf, out_cap, out_len);
+                }
+            } else {
+                const size_t rec_size = 16u + pdu_len;
+                const size_t rec_aligned = (rec_size + 3u) & ~size_t(3u);
+                if (16u + rec_aligned <= dst_cap) {
+                    memset(dst, 0, 16u + rec_aligned);
+                    StoreU32(dst + 0u, 0u);  // SmsFormat = PDU
+                    StoreU32(dst + 4u, 1u);  // ElementCount = 1
+                    StoreU32(dst + 8u, 16u);
+                    StoreU32(dst + 12u, static_cast<uint32_t>(rec_size));
+                    StoreU32(dst + 16u, msg_idx);
+                    StoreU32(dst + 20u, flag_or_st);
+                    StoreU32(dst + 24u, 16u);  // PduDataOffset relative to MBIM_SMS_PDU_RECORD
+                    StoreU32(dst + 28u, pdu_len);
+                    if (pdu_len > 0u) memcpy(dst + 32u, pdu, pdu_len);
+                    ok = WriteIndicate(kUuidSms, cid::kSmsRead, dst, 16u + rec_aligned, out_buf, out_cap, out_len);
+                }
+            }
+            m_pending_sms_head = static_cast<uint32_t>((m_pending_sms_head + 1u) % kMaxPendingSmsInds);
+            --m_pending_sms_count;
+            return ok;
+        }
         return false;
     }
 
@@ -1476,6 +1644,30 @@ private:
         return CallQmi(svc, msg_id, qb, rlen, res, err) && res == qmi_k::kResultSuccess && err == 0u;
     }
 
+    bool CallWms(uint16_t msg_id, const QmiBuilder& qb, size_t& resp_len,
+                 uint16_t& qmi_result, uint16_t& qmi_error) noexcept {
+        resp_len = 0u;
+        qmi_result = 1u;
+        qmi_error = 3u;
+        if (!qb.Ok()) return false;
+        if (!m_qmi.CallWms(msg_id, m_req, qb.Size(),
+                           m_resp, sizeof(m_resp), resp_len, kDefaultQmiTimeoutMs)) {
+            return false;
+        }
+        QmiHeader hdr{};
+        if (!QmiValidateAndParseHeader(m_resp, resp_len, hdr)) return false;
+        if (hdr.flags != qmi_k::kFlagResponse || hdr.msg_id != msg_id) return false;
+        if (!QmiParseResult(m_resp, resp_len, qmi_result, qmi_error)) return false;
+        return true;
+    }
+
+    bool CallWmsOk(uint16_t msg_id, const QmiBuilder& qb) noexcept {
+        size_t rlen = 0u;
+        uint16_t res = 1u;
+        uint16_t err = 3u;
+        return CallWms(msg_id, qb, rlen, res, err) && res == qmi_k::kResultSuccess && err == 0u;
+    }
+
     bool WriteFunctionError(uint32_t txn_id, uint32_t err, uint8_t* out_buf, size_t out_cap,
                             size_t& out_len) noexcept {
         if (out_cap < kFunctionErrorSize) return false;
@@ -1651,16 +1843,30 @@ private:
                     break;
             }
         } else if (UuidEqual(uuid, kUuidSms)) {
-            if (cmd_cid == cid::kSmsConfiguration && cmd_type == kCommandTypeQuery) {
-                InfoBufWriter w(dst, dst_cap, 24u);
-                w.PutU32(0u, 0u);  // SmsStorageState = not initialized
-                w.PutU32(4u, 0u);  // SmsFormat = PDU
-                w.PutU32(8u, 0u);  // MaxMessages
-                w.PutU32(12u, 0u); // CdmaShortMessageSize
-                w.PutU32(16u, 0u); // ScAddrOffset
-                w.PutU32(20u, 0u); // ScAddrSize
-                st = w.Ok() ? status::kSuccess : status::kFailure;
-                dst_len = w.Ok() ? w.Size() : 0u;
+            switch (cmd_cid) {
+                case cid::kSmsConfiguration:
+                    st = (cmd_type == kCommandTypeQuery) ? QuerySmsConfiguration(dst, dst_cap, dst_len)
+                                                         : SetSmsConfiguration(info, info_len, dst, dst_cap, dst_len);
+                    break;
+                case cid::kSmsRead:
+                    st = (cmd_type == kCommandTypeQuery) ? QuerySmsRead(info, info_len, dst, dst_cap, dst_len)
+                                                         : status::kInvalidDeviceServiceOperation;
+                    break;
+                case cid::kSmsSend:
+                    st = (cmd_type == kCommandTypeSet) ? SetSmsSend(info, info_len, dst, dst_cap, dst_len)
+                                                       : status::kInvalidDeviceServiceOperation;
+                    break;
+                case cid::kSmsDelete:
+                    st = (cmd_type == kCommandTypeSet) ? SetSmsDelete(info, info_len)
+                                                       : status::kInvalidDeviceServiceOperation;
+                    break;
+                case cid::kSmsMessageStoreStatus:
+                    st = (cmd_type == kCommandTypeQuery) ? QuerySmsMessageStoreStatus(dst, dst_cap, dst_len)
+                                                         : status::kInvalidDeviceServiceOperation;
+                    break;
+                default:
+                    st = status::kNoDeviceSupport;
+                    break;
             }
         } else if (UuidEqual(uuid, kUuidMsBasicConnectExt)) {
             switch (cmd_cid) {
@@ -1716,7 +1922,9 @@ private:
             cid::kHomeProvider, cid::kVisibleProviders, cid::kRegisterState, cid::kPacketService,
             cid::kSignalState, cid::kConnect, cid::kIpConfiguration, cid::kDeviceServices,
             cid::kDeviceServiceSubscribeList};
-        static constexpr uint32_t kSmsCids[] = {cid::kSmsConfiguration};
+        static constexpr uint32_t kSmsCids[] = {
+            cid::kSmsConfiguration, cid::kSmsRead, cid::kSmsSend,
+            cid::kSmsDelete, cid::kSmsMessageStoreStatus};
         static constexpr uint32_t kExtCids[] = {
             cid::kMsSysCaps, cid::kMsDeviceCapsV2, cid::kMsDeviceSlotMappings,
             cid::kMsSlotInfoStatus, cid::kMsVersion};
@@ -2433,8 +2641,58 @@ private:
 
         // Note: Do NOT call QMI_DSD_GET_SYSTEM_STATUS (0x2A:0x0024) here — on SM7325 MPSS it
         // does not reply on the shared \Device\IPC control port, causing a 1500 ms WAIT_DATA
-        // timeout/cancel that poisons subsequent QMI transactions. NAS_GET_SERVING_SYSTEM
-        // already reports LTE (8) and 5G NR (12) cleanly in <5 ms.
+        // timeout/cancel that poisons subsequent QMI transactions.
+        // Instead, when registered on LTE under MBIMEx >= 2.0, probe NAS_GET_SYS_INFO (0x004D)
+        // for EN-DC / DCNR / NR5G service status, and fall back to NR5G signal TLV 0x17 if needed.
+        if (m_ex_version >= kMbimExVersion20 &&
+            (mbim_reg == reg_state::kHome || mbim_reg == reg_state::kRoaming) &&
+            (avail_dc & data_class::kLte) != 0u &&
+            (avail_dc & (data_class::k5gNsa | data_class::k5gSa)) == 0u) {
+            bool detected_nsa = false;
+            {
+                QmiBuilder sqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasGetSysInfo);
+                size_t srlen = 0u;
+                uint16_t sres = 1u, serr = 0u;
+                if (CallQmi(qmi_k::kSvcNas, qmi_k::kNasGetSysInfo, sqb, srlen, sres, serr) && sres == 0u) {
+                    bool endc_avail = false;
+                    bool dcnr_restricted = false;
+                    bool nr5g_srv_avail = false;
+                    QmiTlv t4e{}, t4f{}, t4a{};
+                    if (QmiFindTlv(m_resp, srlen, 0x4Eu, t4e) && t4e.len >= 1u) {
+                        endc_avail = (t4e.data[0u] == 1u);
+                    }
+                    if (QmiFindTlv(m_resp, srlen, 0x4Fu, t4f) && t4f.len >= 1u) {
+                        dcnr_restricted = (t4f.data[0u] != 0u);
+                    }
+                    if (QmiFindTlv(m_resp, srlen, 0x4Au, t4a) && t4a.len >= 3u) {
+                        nr5g_srv_avail = (t4a.data[0u] == 2u);
+                    }
+                    if ((endc_avail && !dcnr_restricted) || nr5g_srv_avail) {
+                        detected_nsa = true;
+                    }
+                }
+            }
+            if (!detected_nsa) {
+                QmiBuilder sigqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasGetSignalInfo);
+                size_t siglen = 0u;
+                uint16_t sigres = 1u, sigerr = 0u;
+                if (CallQmi(qmi_k::kSvcNas, qmi_k::kNasGetSignalInfo, sigqb, siglen, sigres, sigerr) && sigres == 0u) {
+                    QmiTlv t17{};
+                    if (QmiFindTlv(m_resp, siglen, 0x17u, t17) && t17.len >= 4u) {
+                        const int16_t nr_rsrp = LoadI16(t17.data);
+                        if (nr_rsrp > -200 && nr_rsrp < 0) {
+                            detected_nsa = true;
+                        }
+                    }
+                }
+            }
+            if (detected_nsa) {
+                avail_dc |= data_class::k5gNsa;
+            }
+        }
+
+        m_available_data_classes = avail_dc;
+        m_highest_data_class = HighestDataClass(avail_dc);
 
         // Integer max bitrates per highest available RAT (zero FP!).
         if ((avail_dc & (data_class::k5gSa | data_class::k5gNsa)) != 0u) {
@@ -2593,8 +2851,34 @@ private:
     // ------------------------------------------------------------------------
     // MBIM_CID_SIGNAL_STATE (11)
     // ------------------------------------------------------------------------
-    uint32_t FetchSignalRssi() noexcept {
+    struct SignalDetails {
         uint32_t rssi = 99u;
+        bool has_lte = false;
+        int16_t lte_rsrp = 0;
+        int16_t lte_snr_tenth_db = -32768;
+        bool has_nr5g = false;
+        int16_t nr5g_rsrp = 0;
+        int16_t nr5g_snr_tenth_db = -32768;
+    };
+
+    static uint32_t EncodeMbimRsrp(bool valid, int16_t rsrp_dbm) noexcept {
+        if (!valid || rsrp_dbm <= -200 || rsrp_dbm >= 0) return 127u;
+        int32_t v = static_cast<int32_t>(rsrp_dbm) + 157;
+        if (v < 0) v = 0;
+        if (v > 126) v = 126;
+        return static_cast<uint32_t>(v);
+    }
+
+    static uint32_t EncodeMbimSnr(bool valid, int16_t snr_tenth_db) noexcept {
+        if (!valid || snr_tenth_db < -250 || snr_tenth_db > 500) return 128u;
+        int32_t v = (static_cast<int32_t>(snr_tenth_db) + 235) / 5;
+        if (v < 0) v = 0;
+        if (v > 127) v = 127;
+        return static_cast<uint32_t>(v);
+    }
+
+    void FetchSignalDetails(SignalDetails& out) noexcept {
+        out = SignalDetails{};
         QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kNasGetSignalInfo);
         size_t rlen = 0;
         uint16_t res = 0, err = 0;
@@ -2602,40 +2886,101 @@ private:
             QmiTlv t{};
             if (QmiFindTlv(m_resp, rlen, 0x17u, t) && t.len >= 4u) {
                 const int16_t nr_rsrp = LoadI16(t.data);
-                if (nr_rsrp >= -156 && nr_rsrp <= -31) rssi = RsrpToMbimRssi(nr_rsrp);
+                const int16_t nr_snr = LoadI16(t.data + 2u);
+                if (nr_rsrp > -200 && nr_rsrp < 0) {
+                    out.has_nr5g = true;
+                    out.nr5g_rsrp = nr_rsrp;
+                    out.nr5g_snr_tenth_db = nr_snr;
+                    if (nr_rsrp >= -156 && nr_rsrp <= -31) out.rssi = RsrpToMbimRssi(nr_rsrp);
+                }
             }
-            if (rssi == 99u && QmiFindTlv(m_resp, rlen, 0x14u, t) && t.len >= 6u) {
+            if (QmiFindTlv(m_resp, rlen, 0x14u, t) && t.len >= 6u) {
                 const int16_t lte_rsrp = LoadI16(t.data + 2u);
-                if (lte_rsrp >= -140 && lte_rsrp <= -44) rssi = RsrpToMbimRssi(lte_rsrp);
-                else rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
+                const int16_t lte_snr = LoadI16(t.data + 4u);
+                if (lte_rsrp > -200 && lte_rsrp < 0) {
+                    out.has_lte = true;
+                    out.lte_rsrp = lte_rsrp;
+                    out.lte_snr_tenth_db = lte_snr;
+                }
+                if (out.rssi == 99u) {
+                    if (lte_rsrp >= -140 && lte_rsrp <= -44) out.rssi = RsrpToMbimRssi(lte_rsrp);
+                    else out.rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
+                }
             }
-            if (rssi == 99u && QmiFindTlv(m_resp, rlen, 0x13u, t) && t.len >= 3u) {
-                rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
+            if (out.rssi == 99u && QmiFindTlv(m_resp, rlen, 0x13u, t) && t.len >= 3u) {
+                out.rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
             }
-            if (rssi == 99u && QmiFindTlv(m_resp, rlen, 0x11u, t) && t.len >= 1u) {
-                rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
+            if (out.rssi == 99u && QmiFindTlv(m_resp, rlen, 0x12u, t) && t.len >= 1u) {
+                out.rssi = DbmToMbimRssi(static_cast<int8_t>(t.data[0u]));
             }
         }
-        return rssi;
+    }
+
+    uint32_t FetchSignalRssi() noexcept {
+        SignalDetails details{};
+        FetchSignalDetails(details);
+        return details.rssi;
     }
 
     uint32_t QuerySignalState(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
-        const uint32_t rssi = FetchSignalRssi();
-        m_diag.sig_rssi = rssi;
-        m_last_ind_rssi = rssi;
-        // MBIMEx 2.0 (MBIM_SIGNAL_STATE_INFO_V2) requires 28 bytes (+20 RsrpSnrOffset, +24 RsrpSnrSize);
-        // MbbCx rejects 20-byte MBIM 1.0 payloads after negotiating MBIMEx 2.0, leaving signal bars at 0%!
+        SignalDetails sig{};
+        FetchSignalDetails(sig);
+        m_diag.sig_rssi = sig.rssi;
+        m_last_ind_rssi = sig.rssi;
+        // MBIMEx 2.0 (MBIM_SIGNAL_STATE_INFO_V2) requires 28 bytes (+20 RsrpSnrOffset, +24 RsrpSnrSize).
+        // Keep legacy Rssi (0..31) when only LTE/UMTS/GSM is active so netsh shows Signal % & bars;
+        // when 5G NSA/SA is active with valid NR5G RSRP, populate MBIM_RSRP_SNR and set Rssi = 99.
         const bool is_v2 = (m_ex_version >= kMbimExVersion20);
-        InfoBufWriter w(dst, cap, is_v2 ? 28u : 20u);
-        w.PutU32(0u, rssi);
+        const bool is_5g_active =
+            sig.has_nr5g || ((m_highest_data_class & (data_class::k5gNsa | data_class::k5gSa)) != 0u);
+        const bool emit_rsrp_snr = is_v2 && is_5g_active && sig.has_nr5g;
+
+        if (!emit_rsrp_snr) {
+            InfoBufWriter w(dst, cap, is_v2 ? 28u : 20u);
+            w.PutU32(0u, sig.rssi);
+            w.PutU32(4u, 99u);
+            w.PutU32(8u, m_sig_interval);
+            w.PutU32(12u, m_rssi_threshold);
+            w.PutU32(16u, m_err_threshold);
+            if (is_v2) {
+                w.PutU32(20u, 0u);
+                w.PutU32(24u, 0u);
+            }
+            if (!w.Ok()) return status::kFailure;
+            out_len = w.Size();
+            return status::kSuccess;
+        }
+
+        const uint32_t nr_sys_type =
+            (m_highest_data_class == data_class::k5gSa) ? data_class::k5gSa : data_class::k5gNsa;
+        const uint32_t elem_count = sig.has_lte ? 2u : 1u;
+        const uint32_t rsrp_snr_size = 4u + elem_count * 20u;
+
+        InfoBufWriter w(dst, cap, 28u);
+        w.PutU32(0u, 99u);  // Rssi = unknown when RsrpSnr carries 5G metrics
         w.PutU32(4u, 99u);
         w.PutU32(8u, m_sig_interval);
         w.PutU32(12u, m_rssi_threshold);
         w.PutU32(16u, m_err_threshold);
-        if (is_v2) {
-            w.PutU32(20u, 0u);  // RsrpSnrOffset = 0 (legacy RSSI active)
-            w.PutU32(24u, 0u);  // RsrpSnrSize = 0
+        uint32_t arr_off = 0u;
+        if (!w.ReserveAligned(rsrp_snr_size, arr_off)) return status::kFailure;
+        w.PutU32(20u, arr_off);
+        w.PutU32(24u, rsrp_snr_size);
+        StoreU32(dst + arr_off, elem_count);
+        size_t epos = arr_off + 4u;
+        if (sig.has_lte) {
+            StoreU32(dst + epos + 0u, EncodeMbimRsrp(true, sig.lte_rsrp));
+            StoreU32(dst + epos + 4u, EncodeMbimSnr(true, sig.lte_snr_tenth_db));
+            StoreU32(dst + epos + 8u, 0u);
+            StoreU32(dst + epos + 12u, 0u);
+            StoreU32(dst + epos + 16u, data_class::kLte);
+            epos += 20u;
         }
+        StoreU32(dst + epos + 0u, EncodeMbimRsrp(true, sig.nr5g_rsrp));
+        StoreU32(dst + epos + 4u, EncodeMbimSnr(true, sig.nr5g_snr_tenth_db));
+        StoreU32(dst + epos + 8u, 0u);
+        StoreU32(dst + epos + 12u, 0u);
+        StoreU32(dst + epos + 16u, nr_sys_type);
         if (!w.Ok()) return status::kFailure;
         out_len = w.Size();
         return status::kSuccess;
@@ -3016,6 +3361,512 @@ private:
 
         if (!w.Ok()) return status::kFailure;
         out_len = w.Size();
+        return status::kSuccess;
+    }
+
+    // ------------------------------------------------------------------------
+    // MBIM_UUID_SMS (CIDs 1..5) <-> QMI WMS (0x05)
+    // ------------------------------------------------------------------------
+    static uint32_t MapQmiTagToMbimStatus(uint8_t tag) noexcept {
+        switch (tag) {
+            case qmi_k::kWmsTagMtRead: return 1u;     // Old
+            case qmi_k::kWmsTagMtNotRead: return 0u;  // New
+            case qmi_k::kWmsTagMoSent: return 3u;     // Sent
+            case qmi_k::kWmsTagMoNotSent: return 2u;  // Draft
+            default: return 1u;
+        }
+    }
+
+    static bool MapMbimFlagToQmiTag(uint32_t flag, uint8_t& out_tag) noexcept {
+        switch (flag) {
+            case 2u: out_tag = qmi_k::kWmsTagMtNotRead; return true;  // New
+            case 3u: out_tag = qmi_k::kWmsTagMtRead; return true;     // Old
+            case 4u: out_tag = qmi_k::kWmsTagMoSent; return true;     // Sent
+            case 5u: out_tag = qmi_k::kWmsTagMoNotSent; return true;  // Draft
+            default: return false;
+        }
+    }
+
+    void PushPendingSmsRead(uint32_t msg_index, uint32_t mbim_status,
+                            const uint8_t* pdu, uint32_t pdu_len) noexcept {
+        if (!m_opened || !pdu || pdu_len == 0u || pdu_len > kMaxSmsPduBytes) return;
+        if (m_pending_sms_count >= kMaxPendingSmsInds) {
+            m_pending_sms_head = static_cast<uint32_t>((m_pending_sms_head + 1u) % kMaxPendingSmsInds);
+            --m_pending_sms_count;
+        }
+        PendingSmsInd& dst = m_pending_sms[m_pending_sms_tail];
+        dst.is_store_status = false;
+        dst.msg_index = msg_index;
+        dst.flag_or_status = mbim_status;
+        dst.pdu_len = pdu_len;
+        memcpy(dst.pdu, pdu, pdu_len);
+        m_pending_sms_tail = static_cast<uint32_t>((m_pending_sms_tail + 1u) % kMaxPendingSmsInds);
+        ++m_pending_sms_count;
+        ++m_diag.ind_queued;
+    }
+
+    void PushPendingSmsStoreStatus(uint32_t store_flag, uint32_t msg_index) noexcept {
+        if (!m_opened) return;
+        if (m_pending_sms_count >= kMaxPendingSmsInds) {
+            m_pending_sms_head = static_cast<uint32_t>((m_pending_sms_head + 1u) % kMaxPendingSmsInds);
+            --m_pending_sms_count;
+        }
+        PendingSmsInd& dst = m_pending_sms[m_pending_sms_tail];
+        dst.is_store_status = true;
+        dst.msg_index = msg_index;
+        dst.flag_or_status = store_flag;
+        dst.pdu_len = 0u;
+        m_pending_sms_tail = static_cast<uint32_t>((m_pending_sms_tail + 1u) % kMaxPendingSmsInds);
+        ++m_pending_sms_count;
+        ++m_diag.ind_queued;
+    }
+
+    bool FetchWmsStoreMaxSize(uint8_t storage_type, uint32_t& out_max, uint32_t& out_free,
+                              bool& out_has_free) noexcept {
+        out_max = 0u;
+        out_free = 0u;
+        out_has_free = false;
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsGetStoreMaxSize);
+        qb.AddU8(0x01u, storage_type);
+        qb.AddU8(0x10u, qmi_k::kWmsModeGw);
+        size_t rlen = 0u;
+        uint16_t res = 1u, err = 3u;
+        if (!CallWms(qmi_k::kWmsGetStoreMaxSize, qb, rlen, res, err) || res != 0u) return false;
+        QmiTlv t01{};
+        if (!QmiFindTlv(m_resp, rlen, 0x01u, t01) || t01.len != 4u) return false;
+        out_max = LoadU32(t01.data);
+        QmiTlv t10{};
+        if (QmiFindTlv(m_resp, rlen, 0x10u, t10) && t10.len == 4u) {
+            out_free = LoadU32(t10.data);
+            out_has_free = true;
+        }
+        return true;
+    }
+
+    bool FetchWmsSmscAddress(char* out, size_t out_cap) noexcept {
+        if (out_cap == 0u) return false;
+        out[0] = '\0';
+        QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsGetSmscAddress);
+        qb.AddU8(0x10u, 0u);  // index = 0
+        size_t rlen = 0u;
+        uint16_t res = 1u, err = 3u;
+        if (!CallWms(qmi_k::kWmsGetSmscAddress, qb, rlen, res, err) || res != 0u) return false;
+        QmiTlv t01{};
+        if (!QmiFindTlv(m_resp, rlen, 0x01u, t01) || t01.len < 4u) return false;
+        const bool is_intl = (t01.data[0u] == '1' && t01.data[1u] == '4' && t01.data[2u] == '5');
+        const uint8_t dlen = t01.data[3u];
+        if (static_cast<size_t>(dlen) > static_cast<size_t>(t01.len - 4u)) return false;
+        size_t pos = 0u;
+        if (is_intl && dlen > 0u && t01.data[4u] != '+' && pos + 1u < out_cap) {
+            out[pos++] = '+';
+        }
+        size_t copy_n = dlen;
+        if (copy_n >= out_cap - pos) copy_n = out_cap - pos - 1u;
+        if (copy_n > 0u) memcpy(out + pos, t01.data + 4u, copy_n);
+        out[pos + copy_n] = '\0';
+        return true;
+    }
+
+    bool EnsureWmsInitialized() noexcept {
+        if (m_wms_initialized) return true;
+
+        // 1. Bind WMS subscription (best-effort; SM7325 candidate 0x004C: 0=PRI, 1=SEC).
+        {
+            QmiBuilder bqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsBindSubscription);
+            bqb.AddU8(0x01u, m_active_logical_slot);
+            (void)CallWmsOk(qmi_k::kWmsBindSubscription, bqb);
+        }
+
+        // 2. Claim primary client on persistent kPortWms.
+        {
+            QmiBuilder pqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsSetPrimaryClient);
+            pqb.AddU8(0x01u, 1u);
+            (void)CallWmsOk(qmi_k::kWmsSetPrimaryClient, pqb);
+        }
+
+        // 3. Pick preferred storage (UIM=0 preferred, fallback NV=1).
+        uint32_t max_msgs = 0u, free_slots = 0u;
+        bool has_free = false;
+        if (FetchWmsStoreMaxSize(qmi_k::kWmsStorageUim, max_msgs, free_slots, has_free) && max_msgs > 0u) {
+            m_wms_storage = qmi_k::kWmsStorageUim;
+        } else if (FetchWmsStoreMaxSize(qmi_k::kWmsStorageNv, max_msgs, free_slots, has_free) && max_msgs > 0u) {
+            m_wms_storage = qmi_k::kWmsStorageNv;
+        } else {
+            m_wms_storage = qmi_k::kWmsStorageUim;
+        }
+
+        // 4. Configure GW PP MT SMS routes (STORE_AND_NOTIFY on preferred storage).
+        {
+            QmiBuilder rqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsSetRoutes);
+            uint8_t routes[2u + 5u * 4u] = {};
+            StoreU16(routes + 0u, 5u);
+            // Class 0: transfer-only to client (no storage).
+            routes[2u] = 0u; routes[3u] = 0u; routes[4u] = qmi_k::kWmsStorageNone; routes[5u] = 2u;
+            // Class 1: store and notify on preferred storage.
+            routes[6u] = 0u; routes[7u] = 1u; routes[8u] = m_wms_storage; routes[9u] = 1u;
+            // Class 2: store and notify on UIM.
+            routes[10u] = 0u; routes[11u] = 2u; routes[12u] = qmi_k::kWmsStorageUim; routes[13u] = 1u;
+            // Class 3: store and notify on preferred storage.
+            routes[14u] = 0u; routes[15u] = 3u; routes[16u] = m_wms_storage; routes[17u] = 1u;
+            // Class NONE (4): store and notify on preferred storage.
+            routes[18u] = 0u; routes[19u] = 4u; routes[20u] = m_wms_storage; routes[21u] = 1u;
+            rqb.AddTlv(0x01u, routes, sizeof(routes));
+            rqb.AddU8(0x10u, 1u);  // transfer_ind = CLIENT
+            if (!CallWmsOk(qmi_k::kWmsSetRoutes, rqb)) {
+                // Fallback to minimal single class-NONE route.
+                QmiBuilder fqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsSetRoutes);
+                uint8_t min_route[6] = {1u, 0u, 0u, 4u, m_wms_storage, 1u};
+                fqb.AddTlv(0x01u, min_route, sizeof(min_route));
+                fqb.AddU8(0x10u, 1u);
+                (void)CallWmsOk(qmi_k::kWmsSetRoutes, fqb);
+            }
+        }
+
+        // 5. Enable MT SMS event reporting indications (0x0001).
+        QmiBuilder eqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsSetEventReport);
+        eqb.AddU8(0x10u, 1u);
+        eqb.AddU8(0x11u, 1u);
+        eqb.AddU8(0x12u, 1u);
+        eqb.AddU8(0x13u, 1u);
+        m_wms_initialized = CallWmsOk(qmi_k::kWmsSetEventReport, eqb);
+        return m_wms_initialized;
+    }
+
+    uint32_t QuerySmsConfiguration(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        (void)EnsureWmsInitialized();
+
+        uint32_t max_msgs = 0u, free_slots = 0u;
+        bool has_free = false;
+        bool got_store = FetchWmsStoreMaxSize(qmi_k::kWmsStorageUim, max_msgs, free_slots, has_free);
+        if (got_store && max_msgs > 0u) {
+            m_wms_storage = qmi_k::kWmsStorageUim;
+        } else {
+            uint32_t nv_max = 0u, nv_free = 0u;
+            bool nv_has_free = false;
+            if (FetchWmsStoreMaxSize(qmi_k::kWmsStorageNv, nv_max, nv_free, nv_has_free) && nv_max > 0u) {
+                max_msgs = nv_max;
+                free_slots = nv_free;
+                has_free = nv_has_free;
+                got_store = true;
+                m_wms_storage = qmi_k::kWmsStorageNv;
+            }
+        }
+
+        char smsc[40] = {};
+        (void)FetchWmsSmscAddress(smsc, sizeof(smsc));
+
+        uint32_t ready = m_last_ready_state;
+        if (ready != ready_state::kInitialized) {
+            uint8_t cs = 0u, as = 0u, p1 = 0u;
+            bool has_card = false;
+            if (FetchUimPrimaryState(cs, as, p1, has_card) && has_card && cs == 1u && as == 7u) {
+                ready = ready_state::kInitialized;
+                m_last_ready_state = ready;
+            }
+        }
+        const uint32_t storage_state = (ready == ready_state::kInitialized) ? 1u : 0u;
+
+        InfoBufWriter w(dst, cap, 24u);
+        w.PutU32(0u, storage_state);
+        w.PutU32(4u, 0u);  // Format = PDU
+        w.PutU32(8u, max_msgs);
+        w.PutU32(12u, 0u);  // CdmaShortMessageSize = 0
+        w.AppendAsciiUtf16Le(16u, smsc);
+        if (!w.Ok()) return status::kFailure;
+        out_len = w.Size();
+        return status::kSuccess;
+    }
+
+    uint32_t SetSmsConfiguration(const uint8_t* info, size_t info_len,
+                                 uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        if (!info || info_len < 12u) return status::kInvalidParameters;
+        const uint32_t fmt = LoadU32(info + 0u);
+        if (fmt != 0u) return status::kInvalidParameters;  // Only PDU supported
+        char sc[40] = {};
+        size_t sc_len = 0u;
+        if (!ReadUtf16LeAsAscii(info, info_len, LoadU32(info + 4u), LoadU32(info + 8u),
+                                sc, sizeof(sc), sc_len)) {
+            return status::kInvalidParameters;
+        }
+        (void)EnsureWmsInitialized();
+        if (sc_len > 0u) {
+            const char* addr_type = "129";
+            const char* digits = sc;
+            if (sc[0u] == '+') {
+                addr_type = "145";
+                digits = sc + 1u;
+            }
+            if (digits[0u] == '\0') return status::kInvalidParameters;
+            QmiBuilder qb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsSetSmscAddress);
+            qb.AddString(0x01u, digits);
+            qb.AddTlv(0x10u, reinterpret_cast<const uint8_t*>(addr_type), 3u);
+            qb.AddU8(0x11u, 0u);
+            if (!CallWmsOk(qmi_k::kWmsSetSmscAddress, qb)) {
+                return status::kFailure;
+            }
+        }
+        return QuerySmsConfiguration(dst, cap, out_len);
+    }
+
+    uint32_t QuerySmsRead(const uint8_t* info, size_t info_len,
+                          uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        if (!info || info_len < 12u) return status::kInvalidParameters;
+        const uint32_t fmt = LoadU32(info + 0u);
+        const uint32_t flag = LoadU32(info + 4u);
+        const uint32_t msg_idx = LoadU32(info + 8u);
+        if (fmt != 0u || flag > 5u) return status::kInvalidParameters;
+
+        (void)EnsureWmsInitialized();
+
+        // Single message by 1-based MBIM index -> 0-based QMI memory_index.
+        if (flag == 1u) {
+            if (msg_idx == 0u) return status::kInvalidParameters;
+            const uint32_t qmi_idx = msg_idx - 1u;
+            QmiBuilder rqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsRawRead);
+            uint8_t id_buf[5];
+            id_buf[0u] = m_wms_storage;
+            StoreU32(id_buf + 1u, qmi_idx);
+            rqb.AddTlv(0x01u, id_buf, sizeof(id_buf));
+            rqb.AddU8(0x10u, qmi_k::kWmsModeGw);
+            size_t rlen = 0u;
+            uint16_t res = 1u, err = 3u;
+            if (!CallWms(qmi_k::kWmsRawRead, rqb, rlen, res, err) || res != 0u) {
+                return status::kReadFailure;
+            }
+            QmiTlv rt{};
+            if (!QmiFindTlv(m_resp, rlen, 0x01u, rt) || rt.len < 4u) return status::kReadFailure;
+            const uint8_t tag = rt.data[0u];
+            const uint8_t qfmt = rt.data[1u];
+            const uint16_t raw_len = LoadU16(rt.data + 2u);
+            if (qfmt != qmi_k::kWmsFormatGwPp || static_cast<size_t>(raw_len) > static_cast<size_t>(rt.len - 4u)) {
+                return status::kReadFailure;
+            }
+            const size_t rec_size = 16u + raw_len;
+            const size_t rec_aligned = (rec_size + 3u) & ~size_t(3u);
+            if (16u + rec_aligned > cap) return status::kFailure;
+            memset(dst, 0, 16u + rec_aligned);
+            StoreU32(dst + 0u, 0u);  // SmsFormat = PDU
+            StoreU32(dst + 4u, 1u);  // ElementCount = 1
+            StoreU32(dst + 8u, 16u);
+            StoreU32(dst + 12u, static_cast<uint32_t>(rec_size));
+            StoreU32(dst + 16u, msg_idx);
+            StoreU32(dst + 20u, MapQmiTagToMbimStatus(tag));
+            StoreU32(dst + 24u, 16u);  // PduDataOffset relative to MBIM_SMS_PDU_RECORD
+            StoreU32(dst + 28u, raw_len);
+            if (raw_len > 0u) memcpy(dst + 32u, rt.data + 4u, raw_len);
+            out_len = 16u + rec_aligned;
+            return status::kSuccess;
+        }
+
+        // Batch read (All/New/Old/Sent/Draft) via WMS_LIST_MESSAGES (0x31).
+        QmiBuilder lqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsListMessages);
+        lqb.AddU8(0x01u, m_wms_storage);
+        uint8_t req_tag = 0u;
+        if (MapMbimFlagToQmiTag(flag, req_tag)) {
+            lqb.AddU8(0x10u, req_tag);
+        }
+        lqb.AddU8(0x11u, qmi_k::kWmsModeGw);
+        size_t llen = 0u;
+        uint16_t res = 1u, err = 3u;
+        if (!CallWms(qmi_k::kWmsListMessages, lqb, llen, res, err) || res != 0u) {
+            return status::kReadFailure;
+        }
+
+        struct ListedMsg {
+            uint32_t qmi_idx;
+            uint8_t tag;
+        };
+        static constexpr size_t kMaxBatch = 48u;
+        ListedMsg listed[kMaxBatch] = {};
+        size_t listed_count = 0u;
+
+        QmiTlv lt{};
+        if (QmiFindTlv(m_resp, llen, 0x01u, lt) && lt.len >= 4u) {
+            const uint32_t raw_count = LoadU32(lt.data);  // SM7325 wire format: u32 LE count!
+            const uint32_t max_entries = static_cast<uint32_t>((lt.len - 4u) / 5u);
+            if (raw_count > max_entries) return status::kReadFailure;
+            for (uint32_t i = 0u; i < raw_count && listed_count < kMaxBatch; ++i) {
+                const uint32_t qidx = LoadU32(lt.data + 4u + static_cast<size_t>(i) * 5u);
+                const uint8_t tag = lt.data[4u + static_cast<size_t>(i) * 5u + 4u];
+                if (qidx == 0xFFFFFFFFu) continue;
+                listed[listed_count++] = ListedMsg{qidx, tag};
+            }
+        }
+
+        if (cap < 8u) return status::kFailure;
+        if (listed_count > (cap - 8u) / 8u) listed_count = (cap - 8u) / 8u;
+        if (listed_count == 0u) {
+            StoreU32(dst + 0u, 0u);
+            StoreU32(dst + 4u, 0u);
+            out_len = 8u;
+            return status::kSuccess;
+        }
+
+        const size_t reserved_ol_end = 8u + listed_count * 8u;
+        size_t write_pos = reserved_ol_end;
+        uint32_t rec_offs[kMaxBatch] = {};
+        uint32_t rec_sizes[kMaxBatch] = {};
+        size_t actual = 0u;
+
+        for (size_t i = 0u; i < listed_count; ++i) {
+            QmiBuilder rqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsRawRead);
+            uint8_t id_buf[5];
+            id_buf[0u] = m_wms_storage;
+            StoreU32(id_buf + 1u, listed[i].qmi_idx);
+            rqb.AddTlv(0x01u, id_buf, sizeof(id_buf));
+            rqb.AddU8(0x10u, qmi_k::kWmsModeGw);
+            size_t rlen = 0u;
+            uint16_t rres = 1u, rerr = 3u;
+            if (!CallWms(qmi_k::kWmsRawRead, rqb, rlen, rres, rerr) || rres != 0u) continue;
+            QmiTlv rt{};
+            if (!QmiFindTlv(m_resp, rlen, 0x01u, rt) || rt.len < 4u) continue;
+            const uint8_t tag = rt.data[0u];
+            const uint8_t qfmt = rt.data[1u];
+            const uint16_t raw_len = LoadU16(rt.data + 2u);
+            if (qfmt != qmi_k::kWmsFormatGwPp || static_cast<size_t>(raw_len) > static_cast<size_t>(rt.len - 4u)) {
+                continue;
+            }
+            const size_t rec_size = 16u + raw_len;
+            const size_t rec_aligned = (rec_size + 3u) & ~size_t(3u);
+            if (rec_aligned > cap - write_pos) break;
+            memset(dst + write_pos, 0, rec_aligned);
+            StoreU32(dst + write_pos + 0u, listed[i].qmi_idx + 1u);
+            StoreU32(dst + write_pos + 4u, MapQmiTagToMbimStatus(tag));
+            StoreU32(dst + write_pos + 8u, 16u);  // PduDataOffset relative to MBIM_SMS_PDU_RECORD
+            StoreU32(dst + write_pos + 12u, raw_len);
+            if (raw_len > 0u) memcpy(dst + write_pos + 16u, rt.data + 4u, raw_len);
+            rec_offs[actual] = static_cast<uint32_t>(write_pos);
+            rec_sizes[actual] = static_cast<uint32_t>(rec_size);
+            write_pos += rec_aligned;
+            ++actual;
+        }
+
+        const size_t final_ol_end = 8u + actual * 8u;
+        const size_t shift = reserved_ol_end - final_ol_end;
+        if (shift > 0u && write_pos > reserved_ol_end) {
+            memmove(dst + final_ol_end, dst + reserved_ol_end, write_pos - reserved_ol_end);
+        }
+        StoreU32(dst + 0u, 0u);  // SmsFormat = PDU
+        StoreU32(dst + 4u, static_cast<uint32_t>(actual));
+        for (size_t j = 0u; j < actual; ++j) {
+            StoreU32(dst + 8u + j * 8u, static_cast<uint32_t>(rec_offs[j] - shift));
+            StoreU32(dst + 12u + j * 8u, rec_sizes[j]);
+        }
+        out_len = write_pos - shift;
+        return status::kSuccess;
+    }
+
+    uint32_t SetSmsSend(const uint8_t* info, size_t info_len,
+                        uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        if (!info || info_len < 12u) return status::kInvalidParameters;
+        const uint32_t fmt = LoadU32(info + 0u);
+        if (fmt != 0u) return status::kInvalidParameters;
+        const uint32_t pdu_off = LoadU32(info + 4u);  // relative to offset +4 (MBIM_SMS_SEND_PDU)
+        const uint32_t pdu_sz = LoadU32(info + 8u);
+        if (pdu_off < 8u || pdu_sz == 0u || pdu_sz > kMaxSmsPduBytes ||
+            !ValidateOlPair(info_len - 4u, pdu_off, pdu_sz)) {
+            return status::kInvalidParameters;
+        }
+        const uint8_t* pdu = info + 4u + pdu_off;
+
+        (void)EnsureWmsInitialized();
+
+        QmiBuilder sqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsRawSend);
+        uint8_t send_buf[3u + kMaxSmsPduBytes];
+        send_buf[0u] = qmi_k::kWmsFormatGwPp;
+        StoreU16(send_buf + 1u, static_cast<uint16_t>(pdu_sz));
+        memcpy(send_buf + 3u, pdu, pdu_sz);
+        sqb.AddTlv(0x01u, send_buf, 3u + pdu_sz);
+
+        size_t rlen = 0u;
+        uint16_t res = 1u, err = 3u;
+        if (!CallWms(qmi_k::kWmsRawSend, sqb, rlen, res, err)) return status::kFailure;
+        if (res != 0u) {
+            return (err == 0x0003u || err == 0x0030u) ? status::kInvalidParameters : status::kFailure;
+        }
+        uint16_t msg_id = 0u;
+        QmiTlv t01{};
+        if (!QmiFindTlv(m_resp, rlen, 0x01u, t01) || t01.len < 2u) return status::kFailure;
+        msg_id = LoadU16(t01.data);
+
+        InfoBufWriter w(dst, cap, 4u);
+        w.PutU32(0u, msg_id);
+        if (!w.Ok()) return status::kFailure;
+        out_len = 4u;
+        return status::kSuccess;
+    }
+
+    uint32_t SetSmsDelete(const uint8_t* info, size_t info_len) noexcept {
+        if (!info || info_len < 8u) return status::kInvalidParameters;
+        const uint32_t flag = LoadU32(info + 0u);
+        const uint32_t msg_idx = LoadU32(info + 4u);
+        if (flag > 5u) return status::kInvalidParameters;
+        if (flag == 1u && msg_idx == 0u) return status::kInvalidParameters;
+
+        (void)EnsureWmsInitialized();
+
+        QmiBuilder dqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsDelete);
+        dqb.AddU8(0x01u, m_wms_storage);
+        if (flag == 1u) {
+            dqb.AddU32(0x10u, msg_idx - 1u);
+        } else {
+            uint8_t tag = 0u;
+            if (MapMbimFlagToQmiTag(flag, tag)) {
+                dqb.AddU8(0x11u, tag);
+            }
+        }
+        dqb.AddU8(0x12u, qmi_k::kWmsModeGw);
+        return CallWmsOk(qmi_k::kWmsDelete, dqb) ? status::kSuccess : status::kFailure;
+    }
+
+    uint32_t QuerySmsMessageStoreStatus(uint8_t* dst, size_t cap, size_t& out_len) noexcept {
+        (void)EnsureWmsInitialized();
+
+        uint32_t max_slots = 0u, free_slots = 0u;
+        bool has_free = false;
+        (void)FetchWmsStoreMaxSize(m_wms_storage, max_slots, free_slots, has_free);
+
+        uint32_t store_flag = 0u;
+        if (has_free && max_slots > 0u && free_slots == 0u) {
+            store_flag |= 0x01u;  // MBIM_SMS_FLAG_STORE_FULL
+        }
+
+        uint32_t newest_idx = 0u;
+        QmiBuilder lqb(m_req, sizeof(m_req), qmi_k::kFlagRequest, NextTxn(), qmi_k::kWmsListMessages);
+        lqb.AddU8(0x01u, m_wms_storage);
+        lqb.AddU8(0x10u, qmi_k::kWmsTagMtNotRead);
+        lqb.AddU8(0x11u, qmi_k::kWmsModeGw);
+        size_t llen = 0u;
+        uint16_t res = 1u, err = 3u;
+        if (CallWms(qmi_k::kWmsListMessages, lqb, llen, res, err) && res == 0u) {
+            QmiTlv lt{};
+            if (QmiFindTlv(m_resp, llen, 0x01u, lt) && lt.len >= 4u) {
+                const uint32_t count = LoadU32(lt.data);  // u32 LE count!
+                const uint32_t max_entries = static_cast<uint32_t>((lt.len - 4u) / 5u);
+                if (count > 0u && count <= max_entries) {
+                    bool found_valid = false;
+                    uint32_t best_qmi_idx = 0u;
+                    for (uint32_t i = 0u; i < count; ++i) {
+                        const uint32_t qidx = LoadU32(lt.data + 4u + static_cast<size_t>(i) * 5u);
+                        if (qidx == 0xFFFFFFFFu) continue;
+                        if (!found_valid || qidx > best_qmi_idx) {
+                            best_qmi_idx = qidx;
+                            found_valid = true;
+                        }
+                    }
+                    if (found_valid) {
+                        store_flag |= 0x02u;  // MBIM_SMS_FLAG_NEW_MESSAGE
+                        newest_idx = best_qmi_idx + 1u;
+                    }
+                }
+            }
+        }
+
+        InfoBufWriter w(dst, cap, 8u);
+        w.PutU32(0u, store_flag);
+        w.PutU32(4u, newest_idx);
+        if (!w.Ok()) return status::kFailure;
+        out_len = 8u;
         return status::kSuccess;
     }
 
@@ -3517,6 +4368,7 @@ private:
         }
 
         const bool slot_changed = (target_slot != m_active_slot);
+        const bool was_wms_init = m_wms_initialized;
         m_active_slot = target_slot;
         m_active_logical_slot = target_logical;
         m_slot_mapping_unknown = false;
@@ -3524,8 +4376,17 @@ private:
         m_last_ind_pkt_state = pkt_state::kDetached;
         m_last_ind_rssi = 99u;
         m_last_ind_home_ok = false;
+        m_available_data_classes = data_class::kNone;
+        m_highest_data_class = data_class::kNone;
+        m_wms_initialized = false;
+        m_pending_sms_head = 0u;
+        m_pending_sms_tail = 0u;
+        m_pending_sms_count = 0u;
         BindControlWdsToActiveSub();
         WipeAttachCache();
+        if (was_wms_init) {
+            (void)EnsureWmsInitialized();
+        }
 
         // Notify WwanSvc: emit NotInitialized -> Initialized (new IMSI/ICCID) on slot change so
         // WwanSvc flushes the previous SIM's cached profile/APN and auto-switches to the new SIM's profile!
@@ -3755,6 +4616,26 @@ private:
     bool m_last_ind_home_ok = false;
     uint8_t m_last_ind_op_mode = 0xFFu;
     uint32_t m_pending_ind_mask = 0u;
+    uint32_t m_available_data_classes = data_class::kNone;
+    uint32_t m_highest_data_class = data_class::kNone;
+
+    static constexpr size_t kMaxSmsPduBytes = 320u;
+    static constexpr size_t kMaxPendingSmsInds = 16u;
+    struct PendingSmsInd {
+        bool is_store_status = false;
+        uint32_t msg_index = 0u;
+        uint32_t flag_or_status = 0u;
+        uint32_t pdu_len = 0u;
+        uint8_t pdu[kMaxSmsPduBytes] = {};
+    };
+    bool m_wms_initialized = false;
+    uint8_t m_wms_storage = qmi_k::kWmsStorageUim;
+    uint32_t m_pending_sms_head = 0u;
+    uint32_t m_pending_sms_tail = 0u;
+    uint32_t m_pending_sms_count = 0u;
+    PendingSmsInd m_pending_sms[kMaxPendingSmsInds] = {};
+    uint8_t m_wms_ind_buf[1024] = {};
+
     LteAttachContextCache m_attach_cache{};
     EngineDiag m_diag{};
     char m_last_imei[32] = {};

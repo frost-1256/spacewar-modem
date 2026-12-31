@@ -88,9 +88,35 @@ constexpr uint16_t kNasNetworkScan = 0x0021;
 constexpr uint16_t kNasInitiateNetworkRegister = 0x0022;
 constexpr uint16_t kNasGetServingSystem = 0x0024;
 constexpr uint16_t kNasGetHomeNetwork = 0x0025;
+constexpr uint16_t kNasGetSysSelPref = 0x0034;
 constexpr uint16_t kNasBindSubscription = 0x0045;
 constexpr uint16_t kNasGetSysInfo = 0x004D;
 constexpr uint16_t kNasGetSignalInfo = 0x004F;
+constexpr uint16_t kNasGetEndcStatus = 0x00E8;
+
+// WMS (0x05) — binary-verified SM7325 libqmiservices.so & libqcrilNr.so
+constexpr uint16_t kWmsSetEventReport = 0x0001;
+constexpr uint16_t kWmsRawSend = 0x0020;
+constexpr uint16_t kWmsRawRead = 0x0022;
+constexpr uint16_t kWmsModifyTag = 0x0023;
+constexpr uint16_t kWmsDelete = 0x0024;
+constexpr uint16_t kWmsListMessages = 0x0031;
+constexpr uint16_t kWmsSetRoutes = 0x0032;
+constexpr uint16_t kWmsGetRoutes = 0x0033;
+constexpr uint16_t kWmsGetSmscAddress = 0x0034;
+constexpr uint16_t kWmsSetSmscAddress = 0x0035;
+constexpr uint16_t kWmsGetStoreMaxSize = 0x0036;
+constexpr uint16_t kWmsSendAck = 0x0037;
+constexpr uint16_t kWmsSetPrimaryClient = 0x0045;
+constexpr uint16_t kWmsGetServiceReadyStatus = 0x004A;
+constexpr uint16_t kWmsBindSubscription = 0x004C;
+
+// VOICE (0x09)
+constexpr uint16_t kVoiceGetAllCallInfo = 0x002F;
+constexpr uint16_t kVoiceBindSubscription = 0x0044;
+
+// IMSS (0x12)
+constexpr uint16_t kImssGetServiceEnableConfig = 0x0090;
 
 // PDC (0x24)
 constexpr uint16_t kPdcReset = 0x0020;
@@ -526,7 +552,7 @@ inline bool ParseNasSignalInfoResp(const MessageView& m, ResultCode& rc, NasSign
     if (!ParseResultCode(m, rc)) return false;
     if (!rc.Ok()) return true;
 
-    if (const auto* t = m.FindTlv(0x11); t && t->length >= 1) {
+    if (const auto* t = m.FindTlv(0x12); t && t->length >= 1) {
         out.has_gsm = true;
         out.gsm_rssi = static_cast<int8_t>(t->data[0]);
     }
@@ -580,9 +606,20 @@ inline std::vector<uint8_t> BuildPdcListConfigsReq(uint16_t txn_id, uint32_t con
     return b.Finish();
 }
 
+inline bool ParsePdcIndResult(const MessageView& m, ResultCode& rc) {
+    if (ParseResultCode(m, rc)) return true;
+    // QMI PDC indications report qmi_response_type_v01 in TLV 0x01 rather than 0x02.
+    if (const auto* t = m.FindTlv(0x01); t && t->length == 4) {
+        rc.result = LoadU16(t->data);
+        rc.error = LoadU16(t->data + 2);
+        return true;
+    }
+    return false;
+}
+
 inline bool ParsePdcListConfigsInd(const MessageView& m, ResultCode& rc, PdcListConfigsInd& out) {
     out = PdcListConfigsInd{};
-    if (!ParseResultCode(m, rc)) return false;
+    if (!ParsePdcIndResult(m, rc)) return false;
     if (!rc.Ok()) return true;
     if (const auto* tok = m.FindTlv(0x10)) tok->AsU32(out.ind_token);
     if (const auto* more = m.FindTlv(0x12); more && more->length >= 1) out.more_available = (more->data[0] != 0);
@@ -618,7 +655,7 @@ struct PdcSelectedConfigInd {
 
 inline bool ParsePdcGetSelectedConfigInd(const MessageView& m, ResultCode& rc, PdcSelectedConfigInd& out) {
     out = PdcSelectedConfigInd{};
-    if (!ParseResultCode(m, rc)) return false;
+    if (!ParsePdcIndResult(m, rc)) return false;
     if (!rc.Ok()) return true;
     if (const auto* act = m.FindTlv(0x10); act && act->length >= 1) {
         const uint8_t len = act->data[0];
