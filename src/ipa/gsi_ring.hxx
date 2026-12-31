@@ -222,7 +222,7 @@ public:
         GsiWrite32(GsiCntxtScratch0Off(kGsiEeAp), 0U);
         GsiWrite32(GsiCntxtScratch1Off(kGsiEeAp), 0U);
         GsiWrite32(GsiErrorLogClrOff(kGsiEeAp), 0xFFFFFFFFU);
-        GsiWrite32(GsiCntxtTypeIrqMskOff(kGsiEeAp), kGsiEeTypeIrqMask);
+        MaskForTransition();
         GsiWrite32(GsiCntxtSrcIeobIrqMskOff(kGsiEeAp), 0U);
         GsiWrite32(GsiCntxtSrcChIrqMskOff(kGsiEeAp), kGsiEeIrqMask17);
         GsiWrite32(GsiCntxtSrcEvIrqMskOff(kGsiEeAp), kGsiEeIrqMask17);
@@ -317,6 +317,52 @@ public:
         CaptureErrorRegs();
         return finalSt;
     }
+
+    // Keep level interrupts masked across the passive GLINK/PoFx calls.
+    void MaskForTransition() noexcept {
+        InterlockedExchange(&m_irqPaused, 1);
+        GsiWrite32(GsiCntxtTypeIrqMskOff(kGsiEeAp), 0U);
+    }
+
+    void EnableAfterTransition() noexcept {
+        InterlockedExchange(&m_irqPaused, 0);
+        GsiWrite32(GsiCntxtTypeIrqMskOff(kGsiEeAp), kGsiEeTypeIrqMask);
+    }
+
+    // CtrlLock held, fast-path admission closed and all readers drained.
+    bool PauseRx() noexcept {
+        GsiWrite32(GsiCntxtTypeIrqMskOff(kGsiEeAp), 0U);
+        HarvestTxCompletions(m_ch[EP_AP_MODEM_TX]);
+        if (!m_ch[EP_AP_MODEM_TX].tre_ring.IsEmpty()) return false;
+        for (uint32_t i = EP_AP_MODEM_RX; i <= EP_AP_LAN_RX; ++i) {
+            auto& ch = m_ch[i];
+            // IPAGSIStopChannel(options=0) -> 621C4 -> 654B4 selects STOP (2).
+            // Never collapse on STOP_IN_PROC (4), allocated (1), or a timeout.
+            const auto st = IssueChCmd(ch.gsi_ch, kGsiChCmdStop);
+            const auto state = ChannelState(ch.gsi_ch);
+            if (state != 2U) ch.sw_state = EPIIPA_CH_STOPPED;
+            if (!NT_SUCCESS(st) || state != 3U) return false;
+        }
+        return GsiRead32(GsiCntxtSrcIeobIrqOff(kGsiEeAp)) == 0U;
+    }
+
+    bool ResumeRx() noexcept {
+        for (uint32_t i = EP_AP_MODEM_RX; i <= EP_AP_LAN_RX; ++i) {
+            auto& ch = m_ch[i];
+            if (ch.sw_state != EPIIPA_CH_STOPPED) continue;
+            // 622F0..62358 retains the ring on restart from stopped.
+            const auto state = ChannelState(ch.gsi_ch);
+            if (state != 2U && (state != 3U ||
+                !NT_SUCCESS(IssueChCmd(ch.gsi_ch, kGsiChCmdStart)))) return false;
+            ch.sw_state = EPIIPA_CH_STARTED;
+        }
+        HarvestDlCompletions();
+        HarvestStatusRxCompletions();
+        ProcessGsiDpc();
+        return true;
+    }
+
+    void ForgetHardware() noexcept { m_hwTouched = FALSE; }
 
     void Stop() noexcept {
         const BOOLEAN hadHw = m_hwTouched;
@@ -461,18 +507,20 @@ public:
             }
         }
         // Re-enable EE0 type IRQs only if still active.
-        if (m_active) {
+        if (m_active && !InterlockedCompareExchange(&m_irqPaused, 0, 0)) {
             GsiWrite32(GsiCntxtTypeIrqMskOff(kGsiEeAp), kGsiEeTypeIrqMask);
+            if (InterlockedCompareExchange(&m_irqPaused, 0, 0))
+                GsiWrite32(GsiCntxtTypeIrqMskOff(kGsiEeAp), 0U);
         }
     }
 
-    void FillDiag(EPIIPA_DIAG_INFO& diag) noexcept {
+    void FillDiag(EPIIPA_DIAG_INFO& diag, bool clockReady) noexcept {
         KIRQL irql = 0;
         KeAcquireSpinLock(&m_lock, &irql);
         if (m_dlCb != nullptr) {
             diag.flags |= EPIIPA_FLAG_MBB_IFACE_BOUND;
         }
-        const bool canReadHw =
+        const bool canReadHw = clockReady &&
             (m_gsiBase != nullptr) &&
             (m_hwTouched ||
              ((diag.flags & (EPIIPA_FLAG_MMIO_READ_PERFORMED | EPIIPA_FLAG_POFX_ACTIVE)) ==
@@ -599,6 +647,10 @@ private:
         GsiWrite32(off + 4U, static_cast<uint32_t>(val >> 32));
         GsiWrite32(off, static_cast<uint32_t>(val & 0xFFFFFFFFULL));
         KeMemoryBarrier();
+    }
+
+    uint32_t ChannelState(uint32_t ch) const noexcept {
+        return (GsiRead32(GsiChCntxt0Off(ch, kGsiEeAp)) >> 20) & 0xFU;
     }
 
     NTSTATUS IssueChCmd(uint32_t ch, uint32_t opcode) const noexcept {
@@ -944,6 +996,7 @@ private:
     UCHAR*            m_dmaVa       = nullptr;
     UCHAR*            m_dlScratchVa = nullptr;
     uint64_t          m_dmaPa       = 0ULL;
+    volatile LONG     m_irqPaused = 0;
     BOOLEAN           m_active      = FALSE;
     BOOLEAN           m_hwTouched   = FALSE;
     uint32_t          m_lastErrorLog = 0U;

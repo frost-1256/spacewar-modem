@@ -17,7 +17,7 @@ set "LIB=%LIB%;%KIT%\Lib\%VER%\ucrt\x64;%KIT%\Lib\%VER%\um\x64"
 
 for %%D in ("%~dp0..") do set "ROOT=%%~fD"
 set "TESTS=%~1"
-if not defined TESTS set "TESTS=qmi_wire_test qmi_ims_test phone_ipc_test sms_pdu_test rmtfs_cow_test rmtfs_mem_test qmap_wire_test mbim_wire_test cli_smoke"
+if not defined TESTS set "TESTS=qmi_wire_test qmi_ims_test phone_ipc_test sms_pdu_test rmtfs_cow_test rmtfs_mem_test qmap_wire_test mbim_wire_test ipa_pm_state_test cli_smoke"
 
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo ALL_HOST_TESTS_PASSED: %TESTS%

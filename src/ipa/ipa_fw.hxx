@@ -329,6 +329,7 @@ private:
         m_info.fwStep = EPIIPA_FW_STEP_MDT_ALLOC;
         MdtAlloc mdt{};
         NTSTATUS st = AllocContigBuffer(kIpaFwContigAllocSize, mdt);
+        if (NT_SUCCESS(st) && !mdt.Va) st = STATUS_INSUFFICIENT_RESOURCES;
         if (!NT_SUCCESS(st)) {
             m_info.state = EPIIPA_FW_INIT_FAILED;
             m_info.lastNtStatus = static_cast<uint32_t>(st);
@@ -339,6 +340,7 @@ private:
         m_info.fwStep = EPIIPA_FW_STEP_CARVEOUT_MAP;
         MdtAlloc img{};
         st = AllocContigBuffer(kIpaFwContigAllocSize, img);
+        if (NT_SUCCESS(st) && !img.Va) st = STATUS_INSUFFICIENT_RESOURCES;
         if (!NT_SUCCESS(st)) {
             FreeContigBuffer(mdt);
             m_info.state = EPIIPA_FW_CARVEOUT_INVALID;

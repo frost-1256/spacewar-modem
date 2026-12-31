@@ -23,7 +23,7 @@
 #define EPIIPA_MBB_CHILD_COMPAT  L"IPAB\\EPIMBB_COMPAT"
 #define EPIIPA_DEFAULT_FW_PATH   L"\\??\\C:\\ProgramData\\spacewar-modem\\fw\\yupik_ipa_fws.elf"
 
-#define EPIIPA_ABI_VERSION       4U
+#define EPIIPA_ABI_VERSION       5U
 #define EPIIPA_DATA_IFACE_VER    1U
 #define EPIIPA_DATA_IFACE_MAGIC  0x45415049U  // 'IPAE'
 #define EPIIPA_SMMU_SID_COUNT    5U           // SIDs 0x480..0x484
@@ -351,6 +351,8 @@ typedef struct _EPIIPA_DIAG_INFO {
     uint32_t ipaIrqStts;       // IPA_IRQ_STTS (+0x4008)
     uint32_t gsiTypeIrqStts;   // GSI_EE0_CNTXT_TYPE_IRQ (+0x12080)
     uint32_t reservedAbi4;
+    uint32_t pmState, idleCollapseMs, suspendCount, resumeCount;
+    uint32_t smp2pWakeCount, irqWakeCount, ulWakeCount;
 } EPIIPA_DIAG_INFO;
 
 typedef struct _EPIIPA_POWER_VOTE_REQ {

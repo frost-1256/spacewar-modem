@@ -258,7 +258,9 @@ public:
             (void)KeWaitForSingleObject(&m_idleEvt, Executive, KernelMode, FALSE, &timeout);
         }
 
-        if (m_info.registered && m_perfRegistered && m_info.perfLevel != 0U) {
+        // qcipa7325 17698 -> 1B100 sets P1 once for an operational session.
+        // 18828..18848 idles F0 without undoing P1. Teardown requests P0.
+        if (!perfLevel && m_info.registered && m_perfRegistered && m_info.perfLevel != 0U) {
             IssuePerfState(0U);
         }
 
@@ -302,6 +304,14 @@ public:
         SyncFlags(outFlags);
     }
 
+    bool ClockReady() noexcept {
+        KIRQL irql;
+        KeAcquireSpinLock(&m_lock, &irql);
+        const bool ready = m_activeRequested && m_info.active && m_info.mmuiStateOn;
+        KeReleaseSpinLock(&m_lock, irql);
+        return ready;
+    }
+
     bool IsActive() const noexcept { return m_activeRequested != FALSE; }
 
     EPIIPA_POFX_INFO Snapshot() const noexcept {
@@ -330,6 +340,10 @@ private:
 
     void IssuePerfState(uint32_t perfLevel) noexcept {
         KeClearEvent(&m_perfEvt);
+        KIRQL pendingIrql;
+        KeAcquireSpinLock(&m_lock, &pendingIrql);
+        m_info.perfSetSt = static_cast<uint32_t>(STATUS_PENDING);
+        KeReleaseSpinLock(&m_lock, pendingIrql);
         PO_FX_PERF_STATE_CHANGE change{};
         change.Set        = 0UL;
         change.StateIndex = perfLevel;
@@ -568,6 +582,7 @@ private:
     // ========================================================================
     // Resident (non-paged), <= DISPATCH_LEVEL safe PoFx Callbacks
     // ========================================================================
+    _Function_class_(PO_FX_COMPONENT_ACTIVE_CONDITION_CALLBACK)
     static VOID OnComponentActiveCondition(_In_ PVOID Context, _In_ ULONG Component) {
         IpaPoFxManager* self = static_cast<IpaPoFxManager*>(Context);
         if (!self || Component >= kIpaPoFxComponentCount) {
@@ -582,6 +597,7 @@ private:
         KeSetEvent(&self->m_activeEvt, IO_NO_INCREMENT, FALSE);
     }
 
+    _Function_class_(PO_FX_COMPONENT_IDLE_CONDITION_CALLBACK)
     static VOID OnComponentIdleCondition(_In_ PVOID Context, _In_ ULONG Component) {
         IpaPoFxManager* self = static_cast<IpaPoFxManager*>(Context);
         if (!self || Component >= kIpaPoFxComponentCount) {
@@ -599,6 +615,7 @@ private:
         KeSetEvent(&self->m_idleEvt, IO_NO_INCREMENT, FALSE);
     }
 
+    _Function_class_(PO_FX_COMPONENT_IDLE_STATE_CALLBACK)
     static VOID OnComponentIdleState(_In_ PVOID Context, _In_ ULONG Component, _In_ ULONG State) {
         IpaPoFxManager* self = static_cast<IpaPoFxManager*>(Context);
         if (!self || Component >= kIpaPoFxComponentCount) {
@@ -614,6 +631,7 @@ private:
         }
     }
 
+    _Function_class_(PO_FX_DEVICE_POWER_REQUIRED_CALLBACK)
     static VOID OnDevicePowerRequired(_In_ PVOID Context) {
         IpaPoFxManager* self = static_cast<IpaPoFxManager*>(Context);
         if (self && self->m_poHandle) {
@@ -621,6 +639,7 @@ private:
         }
     }
 
+    _Function_class_(PO_FX_DEVICE_POWER_NOT_REQUIRED_CALLBACK)
     static VOID OnDevicePowerNotRequired(_In_ PVOID Context) {
         IpaPoFxManager* self = static_cast<IpaPoFxManager*>(Context);
         if (self && self->m_poHandle) {
@@ -628,6 +647,7 @@ private:
         }
     }
 
+    _Function_class_(PO_FX_POWER_CONTROL_CALLBACK)
     static NTSTATUS OnPowerControl(
         _In_ PVOID DeviceContext,
         _In_ LPCGUID PowerControlCode,
@@ -658,6 +678,7 @@ private:
         return STATUS_SUCCESS;
     }
 
+    _Function_class_(PO_FX_COMPONENT_PERF_STATE_CALLBACK)
     static VOID OnComponentPerfState(
         _In_ PVOID Context,
         _In_ ULONG Component,

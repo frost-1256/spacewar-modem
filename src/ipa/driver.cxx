@@ -36,6 +36,7 @@
 #include "ipa_fw.hxx"
 #include "ipa_smp2p.hxx"
 #include "gsi_ring.hxx"
+#include "../common/ipa_pm_state.hxx"
 
 namespace {
 
@@ -91,10 +92,21 @@ struct DEVICE_CONTEXT {
     uint32_t        IpaIrqStts;
     uint32_t        IpaIrqEnSaved;
     uint32_t        InitCmdStatus;
+    BOOLEAN         RestartData;
     BOOLEAN         IpaHwTouched;
     BOOLEAN         IpaCoreInited;
     BOOLEAN         MmioReadsPerformed;
     volatile LONG   InterruptsArmed;
+    volatile LONG Readers;
+    KSPIN_LOCK PmLock;
+    IpaPm Pm;
+    WDFTIMER IdleTimer;
+    WDFWORKITEM PmWork;
+    ULONGLONG LastActivity;
+    uint32_t IdleCollapseMs, SuspendCount, ResumeCount, SmpWake, IrqWake;
+    volatile LONG UlWake;
+    uint32_t BeforeIdleIrq, SuspendInfo;
+    struct Packet { uint32_t len; uint8_t mux, data[kUlBufSize]; } Packets[IpaPm::Capacity];
 
     EPIIPA_SMMU_INFO SmmuInfo;
     IpaPoFxManager  PoFx;
@@ -328,6 +340,7 @@ static void FinalizeIpaCoreAndEndpointsLocked(DEVICE_CONTEXT* ctx) noexcept {
 }
 
 static void LoadDriverConfig(DEVICE_CONTEXT* ctx) noexcept {
+    ctx->IdleCollapseMs = ReadRegDword(L"IdleCollapseMs", 0U);
     ctx->BringUpMode       = ReadRegDword(L"BringUpMode", EPIIPA_MODE_SAFE_AUDIT);
     ctx->ReadHwRegs        = (ReadRegDword(L"ReadHwRegs", 0UL) != 0UL) ? TRUE : FALSE;
     ctx->AuditAppsSmmu     = (ReadRegDword(L"AuditAppsSmmu", 0UL) != 0UL) ? TRUE : FALSE;
@@ -401,22 +414,31 @@ static void FillDiagSnapshotLocked(DEVICE_CONTEXT* ctx, EPIIPA_DIAG_INFO* out) n
         out->ipaSharedMemSize = ctx->IpaSharedMemSize;
         out->gsiStatus        = ctx->GsiStatus;
     }
-    out->ipaIrqStts = (ctx->IpaRegVa && ctx->IpaHwTouched)
+    out->ipaIrqStts = (ctx->IpaRegVa && ctx->IpaHwTouched && ctx->PoFx.ClockReady())
                           ? (IpaRead32(ctx, kIpaRegIrqStts) & kIpaIrqValidMask)
                           : ctx->IpaIrqStts;
 
     out->smmu  = ctx->SmmuInfo;
     out->fw    = ctx->Fw.Snapshot();
     ctx->Smp2pClient.FillDiag(out->smp2p);
-    ctx->Gsi.FillDiag(*out);
+    ctx->Gsi.FillDiag(*out, ctx->PoFx.ClockReady());
     out->pofx  = ctx->PoFx.Snapshot();
+    out->pmState = static_cast<uint32_t>(ctx->Pm.state);
+    out->idleCollapseMs = ctx->IdleCollapseMs;
+    out->suspendCount = ctx->SuspendCount;
+    out->resumeCount = ctx->ResumeCount;
+    out->smp2pWakeCount = ctx->SmpWake;
+    out->irqWakeCount = ctx->IrqWake;
+    out->ulWakeCount = static_cast<uint32_t>(InterlockedCompareExchange(&ctx->UlWake, 0, 0));
     out->reservedAbi4 = ctx->InitCmdStatus;
 }
 
 static NTSTATUS EnsurePowerActiveLocked(DEVICE_CONTEXT* ctx, uint32_t perfLevel = 0U) noexcept {
     uint32_t f = ReadFlags(ctx);
-    const NTSTATUS pwrSt = ctx->PoFx.SetPowerVote(true, perfLevel, ctx->PepResourcesPath, f);
+    if (ctx->Pm.running && ctx->IdleCollapseMs) perfLevel = 1U;
+    NTSTATUS pwrSt = ctx->PoFx.SetPowerVote(true, perfLevel, ctx->PepResourcesPath, f);
     SetFlag(ctx, f);
+    if (NT_SUCCESS(pwrSt) && !ctx->PoFx.ClockReady()) pwrSt = STATUS_DEVICE_NOT_READY;
     if (!NT_SUCCESS(pwrSt)) {
         ctx->LastError = static_cast<uint32_t>(pwrSt);
     }
@@ -424,8 +446,209 @@ static NTSTATUS EnsurePowerActiveLocked(DEVICE_CONTEXT* ctx, uint32_t perfLevel 
 }
 
 // ============================================================================
-// Direct-Call WDF Interface (EpiMbb.sys -> EpiIpa.sys)
+// Active data-path power management. CtrlLock serializes passive transitions.
 // ============================================================================
+static void ArmIdle(DEVICE_CONTEXT* c) noexcept {
+    if (c->IdleCollapseMs)
+        WdfTimerStart(c->IdleTimer, WDF_REL_TIMEOUT_IN_MS(c->IdleCollapseMs));
+}
+
+// Fast ISR/DPC readers increment before testing admission. Interlocked operations
+// order that test against closing admission and draining already admitted readers.
+struct IrqReader {
+    DEVICE_CONTEXT* c;
+    explicit IrqReader(DEVICE_CONTEXT* ctx) noexcept : c(ctx) { InterlockedIncrement(&c->Readers); }
+    ~IrqReader() noexcept { InterlockedDecrement(&c->Readers); }
+};
+
+static void DrainReaders(DEVICE_CONTEXT* c) noexcept {
+    InterlockedExchange(&c->InterruptsArmed, 0);
+    while (InterlockedCompareExchange(&c->Readers, 0, 0)) {
+        LARGE_INTEGER t{};
+        t.QuadPart = -10000;
+        KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
+}
+
+static void FlushUl(DEVICE_CONTEXT* c) noexcept {
+    KIRQL irql;
+    KeAcquireSpinLock(&c->PmLock, &irql);
+    while (c->Pm.Accessible() && c->Pm.pending) {
+        const auto& packet = c->Packets[c->Pm.head];
+        if (!NT_SUCCESS(c->Gsi.SubmitUlPacket(packet.mux, packet.data, packet.len))) {
+            WdfTimerStart(c->IdleTimer, WDF_REL_TIMEOUT_IN_MS(10));
+            break;
+        }
+        c->Pm.Pop();
+    }
+    KeReleaseSpinLock(&c->PmLock, irql);
+}
+
+static void SetWakeEndpoints(DEVICE_CONTEXT* c, bool enable) noexcept {
+    // qcipa7325 187EC / 185F8, preserve unrelated endpoint bits.
+    for (uint32_t bit = 1U << 16; bit >= (1U << 9); bit >>= 7) {
+        const auto mask = IpaRead32(c, kIpaRegIrqSuspendEn);
+        IpaWrite32(c, kIpaRegIrqSuspendEn, enable ? mask | bit : mask & ~bit);
+    }
+}
+
+static void PublishClock(DEVICE_CONTEXT* c, bool on) noexcept {
+    uint32_t flags = ReadFlags(c);
+    c->Smp2pClient.WriteClockState(true, on, flags);
+    SetFlag(c, flags);
+}
+
+static bool ResumeLocked(DEVICE_CONTEXT* c, PmReason reason) noexcept {
+    if (!c->Pm.running || c->Pm.Accessible()) return true;
+    KIRQL irql;
+    KeAcquireSpinLock(&c->PmLock, &irql);
+    const bool cold = !c->Pm.clocked;
+    c->Pm.Hold(reason);
+    c->Pm.BeginResume();
+    KeReleaseSpinLock(&c->PmLock, irql);
+    if ((!cold || NT_SUCCESS(EnsurePowerActiveLocked(c))) && c->PoFx.ClockReady()) {
+        c->IpaHwTouched = TRUE;
+        SetWakeEndpoints(c, false);
+        const auto status = IpaRead32(c, kIpaRegIrqStts);
+        if (status & (1U << 14)) {
+            c->SuspendInfo = IpaRead32(c, kIpaRegIrqSuspendInfo) & kIpaIrqSuspendMask;
+            IpaWrite32(c, kIpaRegIrqSuspendClr, kIpaIrqSuspendMask);
+            IpaWrite32(c, kIpaRegIrqClr, 1U << 14);
+        }
+        IpaWrite32(c, kIpaRegIrqEn, c->BeforeIdleIrq);
+        if (c->Gsi.ResumeRx()) {
+            PublishClock(c, true);
+            KeAcquireSpinLock(&c->PmLock, &irql);
+            c->Pm.Ready();
+            KeReleaseSpinLock(&c->PmLock, irql);
+            InterlockedExchange(&c->InterruptsArmed, 1);
+            c->Gsi.EnableAfterTransition();
+            if (cold) {
+                ++c->ResumeCount;
+                if (reason == PmReason::SuspendIrq) ++c->IrqWake;
+                if (reason == PmReason::Smp2pClockQuery) ++c->SmpWake;
+            }
+            ArmIdle(c);
+            FlushUl(c);
+            return true;
+        }
+    }
+    c->LastError = static_cast<uint32_t>(STATUS_DEVICE_NOT_READY);
+    WdfTimerStart(c->IdleTimer, WDF_REL_TIMEOUT_IN_MS(100));
+    return false;
+}
+
+// Re-read opt-out on idle and on diag so an already sleeping device can
+// be brought back without restarting it. Enabling from zero needs a new
+// interrupt object (passive handling), hence a device restart.
+static void RefreshIdleLocked(DEVICE_CONTEXT* c) noexcept {
+    if (!c->IdleCollapseMs) return;
+    const auto interval = ReadRegDword(L"IdleCollapseMs", c->IdleCollapseMs);
+    if (!interval && c->Pm.running) {
+        if (!ResumeLocked(c, PmReason::Ioctl)) return;
+        (void)WdfTimerStop(c->IdleTimer, FALSE);
+        c->IdleCollapseMs = 0;
+        (void)EnsurePowerActiveLocked(c, 0U);
+    }
+    c->IdleCollapseMs = interval;
+}
+
+static void TryIdleLocked(DEVICE_CONTEXT* c) noexcept {
+    RefreshIdleLocked(c);
+    if (!c->IdleCollapseMs) {
+        FlushUl(c);
+        return;
+    }
+    FlushUl(c);
+    KIRQL pendingIrql;
+    KeAcquireSpinLock(&c->PmLock, &pendingIrql);
+    const bool retry = c->Pm.pending != 0U;
+    KeReleaseSpinLock(&c->PmLock, pendingIrql);
+    if (retry) return; // FlushUl armed the short ring-space retry.
+    const auto vote = c->PoFx.Snapshot();
+    if (vote.perfLevel != 1U || vote.perfSetSt != 0U || !c->IpaInterrupt || !c->GsiInterrupt || !c->PoFx.ClockReady() ||
+        !c->Smp2pClient.CanIdle()) {
+        ArmIdle(c);
+        return;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&c->PmLock, &irql);
+    c->Pm.query = false; // CanIdle sampled the synchronized inbound state.
+    const auto elapsed = (KeQueryInterruptTime() - c->LastActivity) / 10000ULL;
+    const bool idle = c->Pm.BeginIdle(c->IdleCollapseMs, elapsed, false);
+    KeReleaseSpinLock(&c->PmLock, irql);
+    if (!idle) {
+        ArmIdle(c);
+        return;
+    }
+    c->Gsi.MaskForTransition();
+    DrainReaders(c);
+    c->BeforeIdleIrq = IpaRead32(c, kIpaRegIrqEn);
+    SetWakeEndpoints(c, true);
+    IpaWrite32(c, kIpaRegIrqEn, c->BeforeIdleIrq | (1U << 14));
+    bool ok = c->Gsi.PauseRx() && c->Smp2pClient.CanIdle();
+    // A DPC admitted before DrainReaders may have just delivered a packet.
+    KeAcquireSpinLock(&c->PmLock, &irql);
+    ok = ok && (KeQueryInterruptTime() - c->LastActivity) / 10000ULL >= c->IdleCollapseMs;
+    KeReleaseSpinLock(&c->PmLock, irql);
+    if (ok) {
+        PublishClock(c, false);
+        ok = c->Smp2pClient.CanIdle() && !(IpaRead32(c, kIpaRegIrqStts) & (1U << 14));
+    }
+    KeAcquireSpinLock(&c->PmLock, &irql);
+    ok = ok && !c->Pm.wake;
+    if (ok) c->Pm.Offline();
+    KeReleaseSpinLock(&c->PmLock, irql);
+    if (!ok) {
+        (void)ResumeLocked(c, PmReason::Ioctl);
+        return;
+    }
+    c->IpaHwTouched = FALSE;
+    uint32_t f = ReadFlags(c);
+    (void)c->PoFx.SetPowerVote(false, 1U, c->PepResourcesPath, f);
+    if (f & EPIIPA_FLAG_MMUI_STATE_ON) {
+        c->LastError = c->PoFx.Snapshot().mmuiSetStateSt;
+        (void)ResumeLocked(c, PmReason::Ioctl);
+        return;
+    }
+    ClearFlag(c, EPIIPA_FLAG_POFX_ACTIVE | EPIIPA_FLAG_MMUI_STATE_ON);
+    ++c->SuspendCount;
+}
+
+static EVT_WDF_WORKITEM PmWorker;
+static VOID PmWorker(WDFWORKITEM item) {
+    auto c = GetDeviceContext(static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(item)));
+    WdfWaitLockAcquire(c->CtrlLock, nullptr);
+    if (c->Pm.running) {
+        KIRQL irql;
+        KeAcquireSpinLock(&c->PmLock, &irql);
+        const bool wake = c->Pm.wake;
+        KeReleaseSpinLock(&c->PmLock, irql);
+        if (c->Pm.Accessible()) TryIdleLocked(c);
+        else if (wake) (void)ResumeLocked(c, PmReason::UlTx);
+    }
+    WdfWaitLockRelease(c->CtrlLock);
+}
+
+static EVT_WDF_TIMER IdleExpired;
+static VOID IdleExpired(WDFTIMER timer) {
+    auto c = GetDeviceContext(static_cast<WDFDEVICE>(WdfTimerGetParentObject(timer)));
+    WdfWorkItemEnqueue(c->PmWork);
+}
+
+static void QueryWake(PVOID context) {
+    auto c = static_cast<DEVICE_CONTEXT*>(context);
+    WdfWaitLockAcquire(c->CtrlLock, nullptr);
+    if (c->Pm.running) {
+        if (c->Pm.Accessible()) {
+            if (c->PoFx.ClockReady()) PublishClock(c, true);
+        } else {
+            (void)ResumeLocked(c, PmReason::Smp2pClockQuery);
+        }
+    }
+    WdfWaitLockRelease(c->CtrlLock);
+}
+
 static NTSTATUS NTAPI IfaceSubmitUl(
     _In_ PVOID    Context,
     _In_ uint8_t  MuxId,
@@ -434,7 +657,29 @@ static NTSTATUS NTAPI IfaceSubmitUl(
 {
     DEVICE_CONTEXT* ctx = static_cast<DEVICE_CONTEXT*>(Context);
     if (!ctx) return STATUS_INVALID_PARAMETER;
-    return ctx->Gsi.SubmitUlPacket(MuxId, IpBuf, IpLen);
+    if (!IpBuf || !IpLen || IpLen > kUlBufSize - kQmapV5Ul8BHdrSize - 4U)
+        return STATUS_INVALID_PARAMETER;
+    KIRQL irql;
+    KeAcquireSpinLock(&ctx->PmLock, &irql);
+    ctx->LastActivity = KeQueryInterruptTime();
+    NTSTATUS st = STATUS_DEVICE_NOT_READY;
+    if (ctx->Pm.Accessible() && !ctx->Pm.pending) {
+        st = ctx->Gsi.SubmitUlPacket(MuxId, IpBuf, IpLen);
+    } else if (ctx->Pm.running) {
+        uint32_t slot;
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        if (ctx->Pm.Queue(slot)) {
+            auto& packet = ctx->Packets[slot];
+            packet.len = IpLen;
+            packet.mux = MuxId;
+            RtlCopyMemory(packet.data, IpBuf, IpLen);
+            if (ctx->Pm.pending == 1U) InterlockedIncrement(&ctx->UlWake);
+            WdfWorkItemEnqueue(ctx->PmWork);
+            st = STATUS_SUCCESS;
+        }
+    }
+    KeReleaseSpinLock(&ctx->PmLock, irql);
+    return st;
 }
 
 static NTSTATUS NTAPI IfaceRegisterDl(
@@ -470,6 +715,8 @@ static NTSTATUS NTAPI IfaceGetDataState(
 }
 
 static NTSTATUS StartDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
+    if (!(ReadFlags(ctx) & EPIIPA_FLAG_IN_D0)) return STATUS_DEVICE_NOT_READY;
+    if (ctx->Pm.running) return ResumeLocked(ctx, PmReason::Ioctl) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
     if (!ctx->Fw.IsAuthenticated()) {
         ctx->LastError = static_cast<uint32_t>(STATUS_DEVICE_NOT_READY);
         return STATUS_DEVICE_NOT_READY;
@@ -505,7 +752,18 @@ static NTSTATUS StartDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
         ClearFlag(ctx, EPIIPA_FLAG_IPA_CORE_INITED);
         return cmdSt;
     }
+    KIRQL irql;
+    KeAcquireSpinLock(&ctx->PmLock, &irql);
+    ctx->Pm.Start();
+    ctx->LastActivity = KeQueryInterruptTime();
+    KeReleaseSpinLock(&ctx->PmLock, irql);
+    if (ctx->IdleCollapseMs && ctx->IpaInterrupt && ctx->GsiInterrupt) {
+        // Allow power collapse once the data path is initialized. F0 is still held.
+        (void)EnsurePowerActiveLocked(ctx, 1U);
+        ArmIdle(ctx);
+    }
     InterlockedExchange(&ctx->InterruptsArmed, 1L);
+    ctx->Gsi.EnableAfterTransition();
     SetFlag(ctx, EPIIPA_FLAG_DATA_PATH_ACTIVE);
     uint32_t smpFlags = ReadFlags(ctx);
     (void)ctx->Smp2pClient.StartAndPoll(ctx->Smp2p, true, smpFlags);
@@ -514,7 +772,22 @@ static NTSTATUS StartDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
 }
 
 static void StopDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
-    InterlockedExchange(&ctx->InterruptsArmed, 0L);
+    (void)WdfTimerStop(ctx->IdleTimer, FALSE);
+    KIRQL irql;
+    KeAcquireSpinLock(&ctx->PmLock, &irql);
+    ctx->Pm.Hold(PmReason::D0Exit);
+    KeReleaseSpinLock(&ctx->PmLock, irql);
+    if (ctx->IpaHwTouched && ctx->Gsi.IsActive() && ctx->PoFx.ClockReady())
+        ctx->Gsi.MaskForTransition();
+    DrainReaders(ctx);
+    const bool accessible = ctx->Gsi.IsActive() && !ctx->IpaHwTouched &&
+        NT_SUCCESS(EnsurePowerActiveLocked(ctx)) && ctx->PoFx.ClockReady();
+    if (accessible) {
+        ctx->IpaHwTouched = TRUE;
+        SetWakeEndpoints(ctx, false);
+    }
+    if (!ctx->PoFx.ClockReady()) ctx->IpaHwTouched = FALSE;
+    if (!ctx->IpaHwTouched) ctx->Gsi.ForgetHardware();
     if (ctx->IpaHwTouched && ctx->IpaRegVa) {
         IpaWrite32(ctx, kIpaRegIrqEn, 0U);
         ctx->IpaIrqEnSaved = 0U;
@@ -524,7 +797,7 @@ static void StopDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
     ctx->IpaCoreInited = FALSE;
     ClearFlag(ctx, EPIIPA_FLAG_DATA_PATH_ACTIVE | EPIIPA_FLAG_IPA_CORE_INITED);
     if (wasActive) {
-        ctx->Smp2p.SetClockEnabled(false);
+        ctx->IpaHwTouched = FALSE;
         uint32_t smpFlags = ReadFlags(ctx);
         ctx->Smp2pClient.WriteClockState(true, false, smpFlags);
         SetFlag(ctx, smpFlags);
@@ -532,10 +805,6 @@ static void StopDataPathLocked(DEVICE_CONTEXT* ctx) noexcept {
         // Release the PoFx/MMUI power vote once GSI channels are stopped and MPSS has been
         // notified clock_enabled=false. Only released when wasActive so an independent manual
         // POWER_VOTE(1) or LOAD_FW session is not dropped unexpectedly.
-        // Note: Active data-path idle collapse (PoFxIdleComponent / /ipa/pc=1 while
-        // DATA_PATH_ACTIVE=1) is intentionally NOT enabled here — binary inspection of
-        // qcipa7325.sys (0x1400185D4..0x140018848) confirms endpoints 0x10/0x09 and GSI
-        // channel/IRQ handlers must be suspended before PoFxIdleComponent + MMUI(FALSE).
         if (ctx->PoFx.IsActive()) {
             uint32_t pwrFlags = ReadFlags(ctx);
             (void)ctx->PoFx.SetPowerVote(false, 0U, ctx->PepResourcesPath, pwrFlags);
@@ -654,9 +923,37 @@ static EVT_WDF_DRIVER_DEVICE_ADD          EvtDriverDeviceAdd;
 // ============================================================================
 // Interrupt Handlers (safe disarmed no-op in Stage 1A audit mode; level-safe mask/clear when armed)
 // ============================================================================
+// A passive ISR keeps a level-triggered wake line masked by the framework
+// until power is restored. Never acknowledge an unclocked register.
+static EVT_WDF_INTERRUPT_ISR PassiveIpaIsr;
+static BOOLEAN PassiveIpaIsr(WDFINTERRUPT interrupt, ULONG message) {
+    UNREFERENCED_PARAMETER(message);
+    auto c = GetDeviceContext(WdfInterruptGetDevice(interrupt));
+    WdfWaitLockAcquire(c->CtrlLock, nullptr);
+    BOOLEAN handled = FALSE;
+    if (c->Pm.running) {
+        const bool waking = !c->Pm.Accessible();
+        if (ResumeLocked(c, PmReason::SuspendIrq)) {
+            const auto bits = IpaRead32(c, kIpaRegIrqStts) & kIpaIrqValidMask;
+            if (bits & (1U << 14)) {
+                c->SuspendInfo = IpaRead32(c, kIpaRegIrqSuspendInfo) & kIpaIrqSuspendMask;
+                IpaWrite32(c, kIpaRegIrqSuspendClr, kIpaIrqSuspendMask);
+            }
+            if (bits) IpaWrite32(c, kIpaRegIrqClr, bits);
+            if (bits || waking) {
+                ++c->IpaIrqInfo.isrCount;
+                handled = TRUE;
+            }
+        }
+    }
+    WdfWaitLockRelease(c->CtrlLock);
+    return handled;
+}
+
 static BOOLEAN EvtIpaInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID) {
     UNREFERENCED_PARAMETER(MessageID);
     DEVICE_CONTEXT* ctx = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
+    IrqReader reader(ctx);
     if (InterlockedCompareExchange(&ctx->InterruptsArmed, 0, 0) == 0 || !ctx->IpaRegVa || !ctx->IpaHwTouched) {
         return FALSE;
     }
@@ -677,6 +974,7 @@ static BOOLEAN EvtIpaInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG Messag
 static VOID EvtIpaInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject) {
     UNREFERENCED_PARAMETER(AssociatedObject);
     DEVICE_CONTEXT* ctx = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
+    IrqReader reader(ctx);
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(&ctx->IpaIrqInfo.dpcCount));
     if (InterlockedCompareExchange(&ctx->InterruptsArmed, 0, 0) != 0 &&
         ctx->IpaRegVa && ctx->IpaHwTouched && ctx->IpaIrqEnSaved != 0U) {
@@ -687,6 +985,7 @@ static VOID EvtIpaInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Assoc
 static BOOLEAN EvtGsiInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID) {
     UNREFERENCED_PARAMETER(MessageID);
     DEVICE_CONTEXT* ctx = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
+    IrqReader reader(ctx);
     if (InterlockedCompareExchange(&ctx->InterruptsArmed, 0, 0) == 0) {
         return FALSE;
     }
@@ -702,8 +1001,15 @@ static BOOLEAN EvtGsiInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG Messag
 static VOID EvtGsiInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject) {
     UNREFERENCED_PARAMETER(AssociatedObject);
     DEVICE_CONTEXT* ctx = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
+    IrqReader reader(ctx);
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(&ctx->GsiIrqInfo.dpcCount));
-    ctx->Gsi.ProcessGsiDpc();
+    if (InterlockedCompareExchange(&ctx->InterruptsArmed, 0, 0)) {
+        KIRQL irql;
+        KeAcquireSpinLock(&ctx->PmLock, &irql);
+        ctx->LastActivity = KeQueryInterruptTime();
+        KeReleaseSpinLock(&ctx->PmLock, irql);
+        ctx->Gsi.ProcessGsiDpc();
+    }
 }
 
 // ============================================================================
@@ -723,8 +1029,36 @@ static VOID EvtIoDeviceControl(
 
     WdfWaitLockAcquire(ctx->CtrlLock, nullptr);
 
+    if (IoControlCode != IOCTL_EPIIPA_GET_DIAG && ctx->Pm.running) {
+        if (!ResumeLocked(ctx, PmReason::Ioctl)) {
+            WdfWaitLockRelease(ctx->CtrlLock);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+        KIRQL irql;
+        KeAcquireSpinLock(&ctx->PmLock, &irql);
+        ctx->LastActivity = KeQueryInterruptTime();
+        KeReleaseSpinLock(&ctx->PmLock, irql);
+        ArmIdle(ctx);
+    }
     switch (IoControlCode) {
     case IOCTL_EPIIPA_GET_DIAG: {
+        RefreshIdleLocked(ctx);
+        // ABI 4 service binaries check both version and exact returned length.
+        const size_t legacy = FIELD_OFFSET(EPIIPA_DIAG_INFO, pmState);
+        if (OutputBufferLength == legacy) {
+            PVOID buffer = nullptr;
+            status = WdfRequestRetrieveOutputBuffer(Request, legacy, &buffer, nullptr);
+            if (NT_SUCCESS(status)) {
+                EPIIPA_DIAG_INFO snapshot{};
+                FillDiagSnapshotLocked(ctx, &snapshot);
+                snapshot.structSize = static_cast<uint32_t>(legacy);
+                snapshot.abiVersion = 4;
+                RtlCopyMemory(buffer, &snapshot, legacy);
+                bytesReturned = legacy;
+            }
+            break;
+        }
         EPIIPA_DIAG_INFO* out = nullptr;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), reinterpret_cast<PVOID*>(&out), nullptr);
         if (NT_SUCCESS(status)) {
@@ -739,6 +1073,11 @@ static VOID EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), reinterpret_cast<PVOID*>(&req), nullptr);
         if (NT_SUCCESS(status)) {
             uint32_t f = ReadFlags(ctx);
+            if (ctx->Pm.running && (!req->enable || req->perfLevel || ctx->IdleCollapseMs)) {
+                status = STATUS_DEVICE_BUSY;
+                break;
+            }
+            if (!req->enable) ctx->IpaHwTouched = FALSE;
             status = ctx->PoFx.SetPowerVote(req->enable != 0U, req->perfLevel, ctx->PepResourcesPath, f);
             SetFlag(ctx, f);
             if (!ctx->PoFx.IsActive()) {
@@ -846,7 +1185,7 @@ static VOID EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), reinterpret_cast<PVOID*>(&req), nullptr);
         if (NT_SUCCESS(status)) {
             const uint32_t curFlags = ReadFlags(ctx);
-            const bool clkActive = ((curFlags & (EPIIPA_FLAG_DATA_PATH_ACTIVE | EPIIPA_FLAG_MMIO_READ_ALLOWED)) != 0U);
+            const bool clkActive = ctx->PoFx.ClockReady();
             uint32_t smpFlags = curFlags;
             ctx->Smp2pClient.OnLockedInboundRequest(ctx->Smp2p, req->inClockQuery != 0U,
                                                     req->inSetupReady != 0U, clkActive, smpFlags);
@@ -863,10 +1202,9 @@ static VOID EvtIoDeviceControl(
     }
 
     case IOCTL_EPIIPA_SMP2P_START: {
-        // Isolated SMP2P "ipa" bring-up: opens outbound/inbound, writes clock_enabled_valid=1 &
-        // clock_enabled=1 if open, and starts the passive-level watcher thread w/o GSI MMIO.
+        // Isolated bring-up advertises the actual clock state.
         uint32_t smpFlags = ReadFlags(ctx);
-        status = ctx->Smp2pClient.StartAndPoll(ctx->Smp2p, true, smpFlags);
+        status = ctx->Smp2pClient.StartAndPoll(ctx->Smp2p, ctx->PoFx.ClockReady(), smpFlags);
         SetFlag(ctx, smpFlags);
         if (!NT_SUCCESS(status)) {
             ctx->LastError = static_cast<uint32_t>(status);
@@ -1020,8 +1358,10 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         }
     }
 
-    // Stage 1C automatic bring-up ONLY when explicitly opted into BringUpMode=1.
-    if (ctx->BringUpMode >= EPIIPA_MODE_FW_AND_GSI && !ctx->Fw.IsAuthenticated()) {
+    // Resume an authenticated path (including manual StartData) after Dx.
+    if ((ctx->RestartData || ctx->BringUpMode >= EPIIPA_MODE_FW_AND_GSI) && ctx->Fw.IsAuthenticated()) {
+        (void)StartDataPathLocked(ctx);
+    } else if (ctx->BringUpMode >= EPIIPA_MODE_FW_AND_GSI) {
         if (NT_SUCCESS(EnsurePowerActiveLocked(ctx, 0U))) {
             uint32_t f = ReadFlags(ctx);
             const NTSTATUS fwSt = ctx->Fw.LoadAndAuthenticate(ctx->FirmwarePath, ctx->FwLoadAddr,
@@ -1044,7 +1384,8 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     DEVICE_CONTEXT* ctx = GetDeviceContext(Device);
 
     WdfWaitLockAcquire(ctx->CtrlLock, nullptr);
-    if (ctx->Gsi.IsActive()) {
+    ctx->RestartData = ctx->Gsi.IsActive();
+    if (ctx->RestartData) {
         StopDataPathLocked(ctx);
     }
     if (ctx->PoFx.IsActive()) {
@@ -1078,8 +1419,13 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
 
     WdfWaitLockAcquire(ctx->CtrlLock, nullptr);
     StopDataPathLocked(ctx);
+    WdfWaitLockRelease(ctx->CtrlLock);
     ctx->Smp2pClient.Close();
+    WdfTimerStop(ctx->IdleTimer, TRUE);
+    WdfWorkItemFlush(ctx->PmWork);
+    WdfWaitLockAcquire(ctx->CtrlLock, nullptr);
     ctx->Gsi.FreeDmaPool();
+    ctx->RestartData = FALSE;
     ctx->Fw.Shutdown();
     {
         uint32_t f = ReadFlags(ctx);
@@ -1154,12 +1500,30 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     st = WdfWaitLockCreate(&lockAttr, &ctx->CtrlLock);
     if (!NT_SUCCESS(st)) return st;
 
+    KeInitializeSpinLock(&ctx->PmLock);
+    ctx->Smp2pClient.Wake = QueryWake;
+    ctx->Smp2pClient.WakeContext = ctx;
+    WDF_WORKITEM_CONFIG work{};
+    WDF_WORKITEM_CONFIG_INIT(&work, PmWorker);
+    work.AutomaticSerialization = FALSE;
+    st = WdfWorkItemCreate(&work, &lockAttr, &ctx->PmWork);
+    if (!NT_SUCCESS(st)) return st;
+    WDF_TIMER_CONFIG timer{};
+    WDF_TIMER_CONFIG_INIT(&timer, IdleExpired);
+    timer.AutomaticSerialization = FALSE;
+    st = WdfTimerCreate(&timer, &lockAttr, &ctx->IdleTimer);
+    if (!NT_SUCCESS(st)) return st;
+
     // Bind PnP interrupts in order (ipa-irq, gsi-irq) matching qcipa7325.sys
     // IPARegisterInterruptRoutines (0x1400291F8): pass WDF_NO_OBJECT_ATTRIBUTES when
     // AutomaticSerialization = FALSE (KMDF 1.11+ rejects explicit ParentObject otherwise!).
     {
         WDF_INTERRUPT_CONFIG ipaCfg{};
         WDF_INTERRUPT_CONFIG_INIT(&ipaCfg, EvtIpaInterruptIsr, EvtIpaInterruptDpc);
+        if (ctx->IdleCollapseMs) {
+            WDF_INTERRUPT_CONFIG_INIT(&ipaCfg, PassiveIpaIsr, nullptr);
+            ipaCfg.PassiveHandling = TRUE;
+        }
         ipaCfg.AutomaticSerialization = FALSE;
         ipaCfg.ShareVector = WdfUseDefault;
         ipaCfg.ReportInactiveOnPowerDown = WdfUseDefault;

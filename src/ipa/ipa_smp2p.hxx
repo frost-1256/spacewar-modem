@@ -76,6 +76,23 @@ static_assert(offsetof(QC_SMP2P_INTERFACE, Deregister) == 0x68U, "SMP2P Deregist
 
 class IpaSmp2pClient {
 public:
+    void (*Wake)(PVOID) = nullptr;
+    PVOID WakeContext = nullptr;
+    bool CanIdle() noexcept {
+        KIRQL irql;
+        KeAcquireSpinLock(&m_stateLock, &irql);
+        const bool ready = m_swState && !m_swState->Snapshot().inClockQuery &&
+            !(m_inLastBits & kSmp2pInClockQuery) && m_outWriteStatus == kSmp2pStatusOk &&
+            m_inOpen && m_outOpen && m_readOk && m_iface.GetEvent;
+        KeReleaseSpinLock(&m_stateLock, irql);
+        return ready && m_threadObj && InterlockedCompareExchange(&m_watcherRunning, 0, 0);
+    }
+    void RecordRead(int32_t rc) noexcept {
+        KIRQL irql;
+        KeAcquireSpinLock(&m_stateLock, &irql);
+        m_readOk = rc == kSmp2pStatusOk;
+        KeReleaseSpinLock(&m_stateLock, irql);
+    }
     void Init(Smp2pIpaState* swState, volatile LONG* flagsPtr) noexcept {
         KeInitializeSpinLock(&m_stateLock);
         KeInitializeMutex(&m_ifaceMutex, 0UL);
@@ -96,6 +113,7 @@ public:
         m_inRegStatus = kSmp2pStatusNotFound;
         m_outWriteStatus = kSmp2pStatusNotFound;
         m_outLastBits = 0U;
+        m_readOk = false;
         m_inLastBits = 0U;
         RtlZeroMemory(&m_iface, sizeof(m_iface));
     }
@@ -243,6 +261,7 @@ public:
         {
             KIRQL irql = 0;
             KeAcquireSpinLock(&m_stateLock, &irql);
+            if (m_swState) m_swState->SetClockEnabled(enabled);
             m_outLastBits = bits;
             KeReleaseSpinLock(&m_stateLock, irql);
         }
@@ -268,6 +287,7 @@ public:
         if (m_inOpen && m_iface.Read && m_inCtx != nullptr) {
             uint32_t bits = 0U;
             const int32_t rc = m_iface.Read(m_inCtx, &bits);
+            RecordRead(rc);
             if (rc == kSmp2pStatusOk) {
                 uint32_t outBitsToWrite = 0U;
                 bool respond = false;
@@ -320,6 +340,7 @@ public:
             KIRQL irql = 0;
             KeAcquireSpinLock(&m_stateLock, &irql);
             m_outOpen = FALSE;
+            m_readOk = false;
             m_inOpen = FALSE;
             KeReleaseSpinLock(&m_stateLock, irql);
         }
@@ -430,6 +451,7 @@ private:
         }
     }
 
+    _Function_class_(KSTART_ROUTINE)
     static VOID WatcherThreadEntry(_In_ PVOID Context) {
         static_cast<IpaSmp2pClient*>(Context)->WatcherLoop();
         PsTerminateSystemThread(STATUS_SUCCESS);
@@ -514,6 +536,7 @@ private:
                 if (m_inOpen && m_iface.Read && m_inCtx != nullptr) {
                     uint32_t bits = 0U;
                     const int32_t rc = m_iface.Read(m_inCtx, &bits);
+                    RecordRead(rc);
                     if (rc == kSmp2pStatusOk) {
                         if (bits == lastObservedInBits) {
                             unchangedSticky = true;
@@ -541,6 +564,14 @@ private:
                                 }
                             }
                             KeReleaseSpinLock(&m_stateLock, irql);
+                        }
+                        // Never take CtrlLock under the GLINK mutex. Resume publishes
+                        // valid + enabled only after both clock votes complete.
+                        if ((bits & kSmp2pInClockQuery) && Wake && (!clkOn || respond)) {
+                            (void)KeReleaseMutex(&m_ifaceMutex, FALSE);
+                            Wake(WakeContext);
+                            (void)KeWaitForSingleObject(&m_ifaceMutex, Executive, KernelMode, FALSE, nullptr);
+                            respond = false;
                         }
                         if (respond && m_outOpen && m_iface.Write && m_outCtx != nullptr) {
                             const int32_t wrc = m_iface.Write(m_outCtx, outBits);
@@ -596,6 +627,7 @@ private:
     KSPIN_LOCK         m_stateLock{};
     KMUTEX             m_ifaceMutex{};
     KEVENT             m_stopEvent{};
+    bool               m_readOk = false;
     PETHREAD           m_threadObj = nullptr;
     Smp2pIpaState*     m_swState = nullptr;
     volatile LONG*     m_flagsPtr = nullptr;

@@ -86,6 +86,12 @@ static const char* ChStateName(uint32_t s) {
 
 static void PrintDiag(const EPIIPA_DIAG_INFO& d) {
     printf("EpiIpa Diagnostic Report (ABI v%u, size=%u B)\n", d.abiVersion, d.structSize);
+    if (d.abiVersion >= 5U) {
+        printf("  pmState=%u idleCollapseMs=%u suspendCount=%u resumeCount=%u "
+               "smp2pWakeCount=%u irqWakeCount=%u ulWakeCount=%u\n",
+               d.pmState, d.idleCollapseMs, d.suspendCount, d.resumeCount,
+               d.smp2pWakeCount, d.irqWakeCount, d.ulWakeCount);
+    }
     printf("  BringUpMode=%u (%s)  Flags=0x%08X  PowerTransitions=%u  LastError=0x%08X\n",
            d.bringUpMode, d.bringUpMode == 0 ? "SAFE_AUDIT" : "FW_AND_GSI",
            d.flags, d.powerTransitions, d.lastError);

@@ -8,7 +8,7 @@ Signature   = "$Windows NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/31/2026,1.0.0.13
+DriverVer   = 12/31/2026,1.0.0.14
 CatalogFile = epiipa.cat
 PnpLockdown = 1
 
@@ -53,6 +53,9 @@ AddReg        = EpiIpa.Service.AddReg
 ; 0x00010003: REG_DWORD, preserve existing value on reinstall
 ; 0x00000002: REG_SZ, preserve existing value on reinstall
 [EpiIpa.Service.AddReg]
+; Opt in only after platform validation of retained RX rings and wake IRQ routing.
+; 0 disables idle collapse. Suggested lab interval is 2000 ms.
+HKR,Parameters,IdleCollapseMs,0x00010003,0
 HKR,Parameters,BringUpMode,0x00010003,0
 HKR,Parameters,ReadHwRegs,0x00010003,0
 HKR,Parameters,AuditAppsSmmu,0x00010003,0
