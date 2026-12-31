@@ -20,6 +20,7 @@
 #include "../common/qmi_ims.hxx"
 #include "../common/qmi_services.hxx"
 #include "../common/qmi_wire.hxx"
+#include "../common/sms_ipc.hxx"
 #include "../transport/ipcr_win.hxx"
 
 namespace {
@@ -80,6 +81,9 @@ struct CliOptions {
     bool phone_mute = false;
     bool has_phone_vol = false;
     uint32_t phone_vol = 1;
+    // SMS pipe client options (\\.\pipe\SpacewarMessages)
+    std::string sms_to;
+    std::string sms_text;
 };
 
 void PrintUsage() {
@@ -110,6 +114,9 @@ void PrintUsage() {
         "  phone-dial     Dial via epiimsd: phone-dial <number> [--cs|--volte] [--sub 0|1]\n"
         "  phone-end      End call(s) via epiimsd: phone-end [call_id] [--sub 0|1]\n"
         "  phone-audio    Set voice audio via epiimsd: [--route handset|speaker] [--mute 0|1] [--vol 0..7]\n"
+        "  sms-status     Query SMS state via \\\\.\\pipe\\SpacewarMessages\n"
+        "  sms-list       List SMS messages via \\\\.\\pipe\\SpacewarMessages\n"
+        "  sms-send       Send SMS via epiimsd: sms-send <to> <text> [--sub 0|1]\n"
         "  all            Run all read-only probes sequentially\n"
         "  scan-all       Brute-scan QMI service IDs 0x0001..0x0060 & 0x0300..0x0310 (ver 0..2)\n"
         "  ssctl-restart  Send QMI_SSCTL_RESTART_REQ (0x0020) to MPSS (node=0) for clean SSR\n"
@@ -1314,6 +1321,101 @@ int RunPhonePipeCmd(const CliOptions& opt) {
     return got_ok ? 0 : 1;
 }
 
+int RunSmsPipeCmd(const CliOptions& opt) {
+    namespace pipc = epi::modem::phone_ipc;
+    namespace sipc = epi::modem::sms_ipc;
+    std::string payload;
+    const char* expect_type = "reply";
+    if (opt.command == "sms-status") {
+        payload = "{\"cmd\":\"status\",\"req_id\":1}\n";
+        expect_type = "state";
+    } else if (opt.command == "sms-list") {
+        payload = "{\"cmd\":\"list\",\"req_id\":1}\n";
+        expect_type = "messages";
+    } else if (opt.command == "sms-send") {
+        payload = "{\"cmd\":\"send\",\"to\":\"";
+        payload += pipc::JsonEscape(opt.sms_to);
+        payload += "\",\"text\":\"";
+        payload += pipc::JsonEscape(opt.sms_text);
+        if (opt.has_sub) {
+            char subbuf[32];
+            std::snprintf(subbuf, sizeof(subbuf), "\",\"sub\":%u,\"req_id\":1}\n", opt.sub_id);
+            payload += subbuf;
+        } else {
+            payload += "\",\"req_id\":1}\n";
+        }
+    } else {
+        return 2;
+    }
+
+    HANDLE hp = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        hp = CreateFileW(sipc::kPipePathW, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hp != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_PIPE_BUSY) break;
+        (void)WaitNamedPipeW(sipc::kPipePathW, 1000u);
+    }
+    if (hp == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "ERROR: Failed to connect to %s (Win32 error %lu).\n",
+                     sipc::kPipePathA, static_cast<unsigned long>(GetLastError()));
+        return 3;
+    }
+
+    DWORD written = 0;
+    if (!WriteFile(hp, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) ||
+        written != static_cast<DWORD>(payload.size())) {
+        std::fprintf(stderr, "ERROR: WriteFile to SMS pipe failed (%lu).\n",
+                     static_cast<unsigned long>(GetLastError()));
+        CloseHandle(hp);
+        return 1;
+    }
+
+    const uint32_t wait_ms = (opt.command == "sms-send" && opt.timeout_ms < 20000u) ? 20000u : opt.timeout_ms;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(wait_ms);
+    const std::string needle = std::string("\"type\":\"") + expect_type + "\"";
+    std::string buf;
+    bool saw = false;
+    bool ok = false;
+    while (GetTickCount64() < deadline && !saw) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(hp, nullptr, 0, nullptr, &avail, nullptr)) break;
+        if (avail == 0) {
+            Sleep(20u);
+            continue;
+        }
+        char chunk[512];
+        DWORD to_read = avail < sizeof(chunk) ? avail : static_cast<DWORD>(sizeof(chunk));
+        DWORD got = 0;
+        if (!ReadFile(hp, chunk, to_read, &got, nullptr) || got == 0) break;
+        buf.append(chunk, got);
+        for (;;) {
+            const size_t nl = buf.find('\n');
+            if (nl == std::string::npos) break;
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            // Skip initial unsolicited state snapshot when waiting for messages/reply.
+            if (std::strcmp(expect_type, "state") != 0 && line.find("\"type\":\"state\"") != std::string::npos) {
+                continue;
+            }
+            std::printf("%s\n", line.c_str());
+            if (line.find(needle) != std::string::npos) {
+                saw = true;
+                ok = (std::strcmp(expect_type, "reply") != 0) ||
+                     (line.find("\"ok\":true") != std::string::npos);
+                break;
+            }
+        }
+    }
+    CloseHandle(hp);
+    if (!saw) {
+        std::fprintf(stderr, "ERROR: Timed out waiting for %s response from epiimsd.\n", expect_type);
+        return 1;
+    }
+    return ok ? 0 : 1;
+}
+
 void RunIms(ipcr::IpcrWinPort& port, ipcr::QmiClient& cli, const CliOptions& opt) {
     std::printf("=== IMSA IMS Registration & Services ===\n");
     ipcr::RouterService svc{};
@@ -2031,6 +2133,14 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
             }
         } else if (a[0] != '-' && opt.command == "wms-send-pdu" && opt.hex_pdu.empty()) {
             opt.hex_pdu = a;
+        } else if (a[0] != '-' && opt.command == "sms-send") {
+            if (opt.sms_to.empty()) {
+                opt.sms_to = a;
+            } else if (opt.sms_text.empty()) {
+                opt.sms_text = a;
+            } else {
+                return false;
+            }
         } else {
             return false;
         }
@@ -2047,13 +2157,15 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
     if (opt.command == "phone-audio" && !opt.has_phone_route && !opt.has_phone_mute && !opt.has_phone_vol) {
         return false;
     }
+    if (opt.command == "sms-send" && (opt.sms_to.empty() || opt.sms_text.empty())) return false;
     return opt.command == "check" || opt.command == "info" || opt.command == "sim" || opt.command == "net" ||
            opt.command == "pdc" || opt.command == "ims" || opt.command == "wms" || opt.command == "5g" ||
            opt.command == "imss" || opt.command == "imss-enable" || opt.command == "voice" ||
            opt.command == "voice-dial" || opt.command == "voice-answer" || opt.command == "voice-end" ||
            opt.command == "voice-dtmf" || opt.command == "wms-send-pdu" || opt.command == "wms-delete" ||
            opt.command == "phone-status" || opt.command == "phone-dial" || opt.command == "phone-end" ||
-           opt.command == "phone-audio" || opt.command == "all" ||
+           opt.command == "phone-audio" || opt.command == "sms-status" || opt.command == "sms-list" ||
+           opt.command == "sms-send" || opt.command == "all" ||
            opt.command == "scan-all" || opt.command == "ssctl-restart" || opt.command == "online" ||
            opt.command == "lpm" || opt.command == "diag-rf" || opt.command == "wds-profiles" ||
            opt.command == "set-attach-apn" || opt.command == "wds-test-data" || opt.command == "dds-get" ||
@@ -2072,6 +2184,9 @@ int main(int argc, char** argv) {
     if (opt.command == "phone-status" || opt.command == "phone-dial" ||
         opt.command == "phone-end" || opt.command == "phone-audio") {
         return RunPhonePipeCmd(opt);
+    }
+    if (opt.command == "sms-status" || opt.command == "sms-list" || opt.command == "sms-send") {
+        return RunSmsPipeCmd(opt);
     }
 
     ipcr::IpcrWinPort port;

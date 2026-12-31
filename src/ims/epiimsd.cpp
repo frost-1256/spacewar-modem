@@ -37,6 +37,8 @@
 #include "../common/qmi_ims.hxx"
 #include "../common/qmi_services.hxx"
 #include "../common/qmi_wire.hxx"
+#include "../common/sms_ipc.hxx"
+#include "../common/sms_pdu.hxx"
 #include "../transport/ipcr_win.hxx"
 
 namespace {
@@ -46,6 +48,8 @@ namespace qims = epi::modem::qmi::ims;
 namespace qdcm = epi::modem::qmi::ims::imsdcm;
 namespace qvoice = epi::modem::qmi::ims::voice;
 namespace pipc = epi::modem::phone_ipc;
+namespace sipc = epi::modem::sms_ipc;
+namespace spdu = epi::modem::sms;
 
 HANDLE g_stop_event = nullptr;
 std::mutex g_log_mtx;
@@ -1148,6 +1152,11 @@ void ApplyAudioCommand(const pipc::ParsedCommand& cmd, bool& out_ok, int64_t& ou
     BroadcastState();
 }
 
+void BroadcastState();
+void BroadcastSmsState();
+void BroadcastSmsMessage(const sipc::SmsMessage& m);
+void BroadcastSmsMessages();
+
 void SyncLegacyImsLocked() {
     if (g_phone.ims_subs[0].registered) {
         g_phone.ims = g_phone.ims_subs[0];
@@ -1175,7 +1184,10 @@ void UpdateImsFromReg(uint32_t sub_id, bool has_status, uint32_t status, bool ha
         SyncLegacyImsLocked();
         changed = (g_phone.ims_subs[sub_id] != before_sub) || (g_phone.ims != before_top);
     }
-    if (changed) BroadcastState();
+    if (changed) {
+        BroadcastState();
+        BroadcastSmsState();
+    }
 }
 
 void UpdateImsFromSrv(uint32_t sub_id, const qmi::ImsaSrvStatus& srv) {
@@ -1191,7 +1203,10 @@ void UpdateImsFromSrv(uint32_t sub_id, const qmi::ImsaSrvStatus& srv) {
         SyncLegacyImsLocked();
         changed = (g_phone.ims_subs[sub_id] != before_sub) || (g_phone.ims != before_top);
     }
-    if (changed) BroadcastState();
+    if (changed) {
+        BroadcastState();
+        BroadcastSmsState();
+    }
 }
 
 void UpdateCallsAndAudio(uint8_t sub, const std::vector<qvoice::CallInfo>& calls, uint32_t default_sub,
@@ -1792,6 +1807,828 @@ void VoiceMonitorThreadProc(Options opt, uint32_t sub_id) {
     port.Close();
 }
 
+// ============================================================================
+// Dual-SIM SMS Backend (WMS 0x0005 monitor, JSONL store, \\.\pipe\SpacewarMessages)
+// ============================================================================
+std::mutex g_sms_mtx;  // Lock order: never acquire g_phone_mtx while holding g_sms_mtx.
+std::array<sipc::SmsSubState, 2> g_sms_subs{};
+sipc::SmsStore g_sms_store;
+sipc::MultipartAssembler g_sms_assembler;
+std::wstring g_sms_store_path;
+std::atomic<uint8_t> g_sms_concat_ref{1};
+std::atomic<uint8_t> g_sms_mr{1};
+
+std::mutex g_sms_pipe_mtx;
+std::vector<std::shared_ptr<PipeClient>> g_sms_pipe_clients;
+
+int64_t CurrentUnixUtcSec() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui{};
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    constexpr uint64_t kUnixEpochDiff100ns = 116444736000000000ULL;
+    return ui.QuadPart >= kUnixEpochDiff100ns
+               ? static_cast<int64_t>((ui.QuadPart - kUnixEpochDiff100ns) / 10000000ULL)
+               : 0;
+}
+
+std::wstring ComputeSmsStorePath(const Options& opt) {
+    if (!opt.log_path.empty()) {
+        const std::wstring lw = Utf8ToWide(opt.log_path);
+        const size_t slash = lw.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            return lw.substr(0, slash + 1u) + L"sms_store.jsonl";
+        }
+        return L"sms_store.jsonl";
+    }
+    CreateDirectoryW(L"C:\\ProgramData\\spacewar-modem", nullptr);
+    return L"C:\\ProgramData\\spacewar-modem\\sms_store.jsonl";
+}
+
+void LoadSmsStoreFromDisk(const std::wstring& path) {
+    FILE* fp = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+    if (!fp) return;
+    std::string content;
+    char buf[1024];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        if (n == 0) break;
+        content.append(buf, n);
+        if (content.size() > 2u * 1024u * 1024u) break;
+    }
+    std::fclose(fp);
+    std::lock_guard<std::mutex> lk(g_sms_mtx);
+    g_sms_store.LoadJsonlContent(content);
+    LogLine("[SMS] Loaded %zu message(s) from store (unread=%u).",
+            g_sms_store.Items().size(), g_sms_store.UnreadCount());
+}
+
+void RewriteSmsStoreLocked() {
+    if (g_sms_store_path.empty()) return;
+    const std::wstring tmp = g_sms_store_path + L".tmp";
+    FILE* fp = _wfsopen(tmp.c_str(), L"wb", _SH_DENYNO);
+    if (!fp) {
+        LogLine("[SMS] WARN: Could not open temp store file for rewrite (err=%lu)",
+                static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    const std::string dump = g_sms_store.DumpJsonlContent();
+    const bool write_ok = dump.empty() || std::fwrite(dump.data(), 1, dump.size(), fp) == dump.size();
+    std::fflush(fp);
+    std::fclose(fp);
+    if (!write_ok || !MoveFileExW(tmp.c_str(), g_sms_store_path.c_str(),
+                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        LogLine("[SMS] WARN: Atomic store rewrite failed (err=%lu)", static_cast<unsigned long>(GetLastError()));
+        DeleteFileW(tmp.c_str());
+    }
+}
+
+void AppendSmsStoreLocked(const sipc::SmsMessage& m) {
+    if (g_sms_store_path.empty()) return;
+    FILE* fp = _wfsopen(g_sms_store_path.c_str(), L"ab", _SH_DENYNO);
+    if (!fp) {
+        LogLine("[SMS] WARN: Could not open store file for append (err=%lu)",
+                static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    const std::string line = sipc::SerializeMessageJson(m) + "\n";
+    (void)std::fwrite(line.data(), 1, line.size(), fp);
+    std::fflush(fp);
+    std::fclose(fp);
+}
+
+std::string BuildSmsStateJson() {
+    std::array<pipc::ImsSnapshot, 2> ims_snap{};
+    {
+        std::lock_guard<std::mutex> lk(g_phone_mtx);
+        ims_snap = g_phone.ims_subs;
+    }
+    std::array<sipc::SmsSubState, 2> subs{};
+    uint32_t unread = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_sms_mtx);
+        subs = g_sms_subs;
+        unread = g_sms_store.UnreadCount();
+    }
+    for (size_t i = 0; i < 2u; ++i) {
+        subs[i].smsoip = ims_snap[i].smsoip;
+        subs[i].registered = ims_snap[i].registered;
+    }
+    return sipc::SerializeStateJson(subs, unread);
+}
+
+std::string BuildSmsMessagesJson() {
+    std::vector<sipc::SmsMessage> items;
+    {
+        std::lock_guard<std::mutex> lk(g_sms_mtx);
+        items = g_sms_store.Items();
+    }
+    return sipc::SerializeMessagesJson(items);
+}
+
+void BroadcastSmsLine(const std::string& line_with_nl) {
+    std::vector<std::shared_ptr<PipeClient>> targets;
+    {
+        std::lock_guard<std::mutex> lk(g_sms_pipe_mtx);
+        targets = g_sms_pipe_clients;
+    }
+    for (const auto& c : targets) {
+        if (!c->closed.load()) {
+            (void)WritePipeLine(c, line_with_nl);
+        }
+    }
+}
+
+void BroadcastSmsState() { BroadcastSmsLine(BuildSmsStateJson() + "\n"); }
+void BroadcastSmsMessage(const sipc::SmsMessage& m) { BroadcastSmsLine(sipc::SerializeMessageEventJson(m) + "\n"); }
+void BroadcastSmsMessages() { BroadcastSmsLine(BuildSmsMessagesJson() + "\n"); }
+
+void CommitAssembledIncomingSms(const sipc::AssembledSms& sms_in) {
+    sipc::SmsMessage stored{};
+    bool inserted = false;
+    {
+        std::lock_guard<std::mutex> lk(g_sms_mtx);
+        const int64_t ts = sms_in.ts > 0 ? sms_in.ts : CurrentUnixUtcSec();
+        if (!g_sms_store.ContainsDuplicate(sms_in.sub, "in", sms_in.peer, sms_in.text, ts)) {
+            bool trimmed = false;
+            stored = g_sms_store.Add(sms_in.sub, "in", sms_in.peer, sms_in.text, ts, "received", false, trimmed);
+            if (trimmed) {
+                RewriteSmsStoreLocked();
+            } else {
+                AppendSmsStoreLocked(stored);
+            }
+            inserted = true;
+        }
+    }
+    if (inserted) {
+        LogLine("[SMS sub=%u] Stored MT id=%llu from '%s' (%zu B)",
+                stored.sub, static_cast<unsigned long long>(stored.id),
+                stored.peer.c_str(), stored.text.size());
+        BroadcastSmsMessage(stored);
+        BroadcastSmsState();
+    }
+}
+
+void HandleDecodedMtSms(uint32_t sub_id, const spdu::DecodedSms& d) {
+    sipc::AssembledSms assembled{};
+    bool ready = false;
+    const int64_t ts = d.ts_utc > 0 ? d.ts_utc : CurrentUnixUtcSec();
+    {
+        std::lock_guard<std::mutex> lk(g_sms_mtx);
+        if (d.has_concat) {
+            ready = g_sms_assembler.PushPart(sub_id, d.sender, d.concat_ref, d.concat_total,
+                                             d.concat_seq, d.text, ts, GetTickCount64(), assembled);
+        } else {
+            assembled = sipc::AssembledSms{sub_id, d.sender, d.text, ts};
+            ready = true;
+        }
+    }
+    if (ready) {
+        CommitAssembledIncomingSms(assembled);
+    } else {
+        LogLine("[SMS sub=%u] Buffered MT concat ref=%u part=%u/%u from '%s'",
+                sub_id, d.concat_ref, d.concat_seq, d.concat_total, d.sender.c_str());
+    }
+}
+
+void WmsDeleteStored(ipcr::QmiClient& cli, const ipcr::RouterAddress& addr, uint8_t storage,
+                     uint32_t mem_idx, uint32_t timeout_ms, uint32_t sub_id) {
+    auto req = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsDelete)
+                   .AddU8(0x01, storage)
+                   .AddU32(0x10, mem_idx)
+                   .AddU8(0x12, 1u)  // GW
+                   .Finish();
+    std::vector<uint8_t> resp;
+    qmi::MessageView mv;
+    qmi::ResultCode rc{};
+    if (cli.Transact(addr, qmi::ByteSpan(req), resp, timeout_ms) == ipcr::TransportStatus::Ok &&
+        qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
+        LogLine("[WMS sub=%u] DELETE storage=%u idx=%u: rc=%u err=%s(0x%04X)",
+                sub_id, storage, mem_idx, rc.result, qmi::ErrorName(rc.error), rc.error);
+    }
+}
+
+void WmsReadAndImportOne(ipcr::QmiClient& cli, const ipcr::RouterAddress& addr, uint8_t storage,
+                         uint32_t mem_idx, uint32_t timeout_ms, uint32_t sub_id, bool delete_after) {
+    uint8_t id_buf[5];
+    id_buf[0] = storage;
+    qmi::StoreU32(id_buf + 1, mem_idx);
+    auto rreq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsRawRead)
+                    .AddTlv(0x01, id_buf, sizeof(id_buf))
+                    .AddU8(0x10, 1u)  // GW
+                    .Finish();
+    std::vector<uint8_t> resp;
+    qmi::MessageView mv;
+    qmi::ResultCode rc{};
+    if (cli.Transact(addr, qmi::ByteSpan(rreq), resp, timeout_ms) != ipcr::TransportStatus::Ok ||
+        !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+        return;
+    }
+    const auto* t = mv.FindTlv(0x01);
+    if (!t || t->length < 4u) return;
+    const uint8_t fmt = t->data[1];
+    const uint16_t raw_len = qmi::LoadU16(t->data + 2);
+    if (fmt != qims::wms::kFormatGwPp || raw_len == 0u || 4u + raw_len > t->length) return;
+    spdu::DecodedSms dec{};
+    if (spdu::DecodeDeliverPdu(t->data + 4, raw_len, dec)) {
+        HandleDecodedMtSms(sub_id, dec);
+        if (delete_after) WmsDeleteStored(cli, addr, storage, mem_idx, timeout_ms, sub_id);
+    } else {
+        LogLine("[WMS sub=%u] WARN: Failed to decode stored MT PDU (storage=%u idx=%u len=%u)",
+                sub_id, storage, mem_idx, raw_len);
+    }
+}
+
+void WmsMonitorThreadProc(Options opt, uint32_t sub_id) {
+    ipcr::IpcrWinPort port;
+    if (port.Open() != ERROR_SUCCESS) return;
+    port.SetWakeEvent(g_stop_event);
+    ipcr::QmiClient cli(port);
+
+    bool bound = false;
+    bool wms_ready_ok = false;
+    bool wms_smsc_ok = false;
+    uint64_t last_ready_poll_ms = 0;
+    ipcr::RouterAddress active{};
+    for (;;) {
+        if (WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) break;
+
+        // Flush expired multipart reassembly buffers regularly.
+        std::vector<sipc::AssembledSms> expired;
+        if (sub_id == 0u) {
+            std::lock_guard<std::mutex> lk(g_sms_mtx);
+            expired = g_sms_assembler.FlushExpired(GetTickCount64(), sipc::kMultipartTimeoutMs);
+        }
+        for (const auto& e : expired) CommitAssembledIncomingSms(e);
+
+        ipcr::RouterService svc{};
+        if (!FindServiceMpss(port, qmi::svc::kWms, 1, svc)) {
+            if (bound) {
+                LogLine("[WMS sub=%u] Service disappeared; resetting monitor.", sub_id);
+                bound = false;
+                wms_ready_ok = false;
+                wms_smsc_ok = false;
+                std::lock_guard<std::mutex> lk(g_sms_mtx);
+                g_sms_subs[sub_id].ready = false;
+            }
+            if (WaitForSingleObject(g_stop_event, 1000u) == WAIT_OBJECT_0) break;
+            continue;
+        }
+        if (!bound || svc.addr != active) {
+            std::vector<uint8_t> resp;
+            qmi::MessageView mv;
+            qmi::ResultCode rc{};
+            auto breq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsBindSubscription)
+                            .AddU8(0x01, static_cast<uint8_t>(sub_id))
+                            .Finish();
+            if (cli.Transact(svc.addr, qmi::ByteSpan(breq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
+                LogLine("[WMS sub=%u] BIND_SUB(0x4C, sub=%u): rc=%u err=%s(0x%04X)",
+                        sub_id, sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+            }
+
+            bool is_ready = false;
+            auto ready_req = qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kWmsGetServiceReadyStatus);
+            if (cli.Transact(svc.addr, qmi::ByteSpan(ready_req),
+                             resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc) && rc.Ok()) {
+                uint8_t r = 0;
+                if (const auto* t = mv.FindTlv(0x10); t && t->AsU8(r)) is_ready = (r != 0u);
+            }
+
+            std::string smsc;
+            auto screq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsGetSmscAddress)
+                             .AddU8(0x10, 0u)
+                             .Finish();
+            if (cli.Transact(svc.addr, qmi::ByteSpan(screq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc) && rc.Ok()) {
+                if (const auto* t = mv.FindTlv(0x01); t && t->length >= 4u) {
+                    const std::string type(reinterpret_cast<const char*>(t->data), 3);
+                    const uint8_t dlen = t->data[3];
+                    if (4u + static_cast<size_t>(dlen) <= t->length) {
+                        const std::string digits(reinterpret_cast<const char*>(t->data + 4), dlen);
+                        if (!digits.empty()) {
+                            smsc = (type == "145" && digits[0] != '+') ? ("+" + digits) : digits;
+                        }
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(g_sms_mtx);
+                g_sms_subs[sub_id].ready = is_ready;
+                g_sms_subs[sub_id].smsc = smsc;
+            }
+            wms_ready_ok = is_ready;
+            wms_smsc_ok = !smsc.empty();
+            last_ready_poll_ms = GetTickCount64();
+            LogLine("[WMS sub=%u] ready=%u smsc='%s'", sub_id, is_ready ? 1u : 0u, smsc.c_str());
+            BroadcastSmsState();
+
+            // Register MT event report (do NOT call SET_PRIMARY_CLIENT so we don't fight EpiMbb.sys).
+            auto ereq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsSetEventReport)
+                            .AddU8(0x10, 1u)
+                            .Finish();
+            if (cli.Transact(svc.addr, qmi::ByteSpan(ereq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                qmi::ParseMessage(qmi::ByteSpan(resp), mv) && qmi::ParseResultCode(mv, rc)) {
+                LogLine("[WMS sub=%u] SET_EVENT_REPORT(0x01, mt=1): rc=%u err=%s(0x%04X)",
+                        sub_id, rc.result, qmi::ErrorName(rc.error), rc.error);
+            }
+
+            // Startup import of unread (tag=1 MT_NOT_READ) messages from UIM(0) and NV(1), then delete.
+            for (uint8_t storage = 0; storage < 2u; ++storage) {
+                auto lreq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsListMessages)
+                                .AddU8(0x01, storage)
+                                .AddU8(0x11, 1u)  // GW
+                                .Finish();
+                if (cli.Transact(svc.addr, qmi::ByteSpan(lreq), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
+                    !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+                    continue;
+                }
+                const auto* t = mv.FindTlv(0x01);
+                if (!t || t->length < 4u) continue;
+                const uint32_t cnt = qmi::LoadU32(t->data);
+                const uint32_t max_e = static_cast<uint32_t>((t->length - 4u) / 5u);
+                std::vector<uint32_t> unread_idxs;
+                for (uint32_t i = 0; i < cnt && i < max_e && i < 64u; ++i) {
+                    const uint32_t idx = qmi::LoadU32(t->data + 4u + static_cast<size_t>(i) * 5u);
+                    const uint8_t tag = t->data[4u + static_cast<size_t>(i) * 5u + 4u];
+                    if (tag == 1u) unread_idxs.push_back(idx);
+                }
+                for (uint32_t idx : unread_idxs) {
+                    LogLine("[WMS sub=%u] Importing unread stored MT storage=%u idx=%u", sub_id, storage, idx);
+                    WmsReadAndImportOne(cli, svc.addr, storage, idx, opt.timeout_ms, sub_id, true);
+                }
+            }
+
+            bound = true;
+            active = svc.addr;
+        }
+
+        // At cold boot, WMS may not be ready until a few seconds after SIM init; retry every 2s until ready+SMSC.
+        if (bound && (!wms_ready_ok || !wms_smsc_ok)) {
+            const uint64_t now_ms = GetTickCount64();
+            if (now_ms >= last_ready_poll_ms + 2000u) {
+                last_ready_poll_ms = now_ms;
+                std::vector<uint8_t> resp;
+                qmi::MessageView rmv;
+                qmi::ResultCode rrc{};
+                bool new_ready = wms_ready_ok;
+                if (!wms_ready_ok) {
+                    auto rreq = qmi::BuildEmptyReq(cli.NextTxnId(), qmi::msg::kWmsGetServiceReadyStatus);
+                    if (cli.Transact(active, qmi::ByteSpan(rreq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                        qmi::ParseMessage(qmi::ByteSpan(resp), rmv) && qmi::ParseResultCode(rmv, rrc) && rrc.Ok()) {
+                        uint8_t r = 0;
+                        if (const auto* t = rmv.FindTlv(0x10); t && t->AsU8(r)) new_ready = (r != 0u);
+                    }
+                }
+                std::string new_smsc;
+                if (!wms_smsc_ok && new_ready) {
+                    auto screq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsGetSmscAddress)
+                                     .AddU8(0x10, 0u)
+                                     .Finish();
+                    if (cli.Transact(active, qmi::ByteSpan(screq), resp, opt.timeout_ms) == ipcr::TransportStatus::Ok &&
+                        qmi::ParseMessage(qmi::ByteSpan(resp), rmv) && qmi::ParseResultCode(rmv, rrc) && rrc.Ok()) {
+                        if (const auto* t = rmv.FindTlv(0x01); t && t->length >= 4u) {
+                            const std::string type(reinterpret_cast<const char*>(t->data), 3);
+                            const uint8_t dlen = t->data[3];
+                            if (4u + static_cast<size_t>(dlen) <= t->length) {
+                                const std::string digits(reinterpret_cast<const char*>(t->data + 4), dlen);
+                                if (!digits.empty()) {
+                                    new_smsc = (type == "145" && digits[0] != '+') ? ("+" + digits) : digits;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (new_ready != wms_ready_ok || !new_smsc.empty()) {
+                    const bool became_ready = !wms_ready_ok && new_ready;
+                    wms_ready_ok = new_ready;
+                    if (!new_smsc.empty()) wms_smsc_ok = true;
+                    {
+                        std::lock_guard<std::mutex> lk(g_sms_mtx);
+                        g_sms_subs[sub_id].ready = wms_ready_ok;
+                        if (!new_smsc.empty()) g_sms_subs[sub_id].smsc = new_smsc;
+                    }
+                    LogLine("[WMS sub=%u] Refresh ready=%u smsc='%s'",
+                            sub_id, wms_ready_ok ? 1u : 0u, new_smsc.c_str());
+                    if (became_ready) {
+                        for (uint8_t storage = 0; storage < 2u; ++storage) {
+                            auto lreq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsListMessages)
+                                            .AddU8(0x01, storage)
+                                            .AddU8(0x11, 1u)
+                                            .Finish();
+                            if (cli.Transact(active, qmi::ByteSpan(lreq), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
+                                !qmi::ParseMessage(qmi::ByteSpan(resp), rmv) || !qmi::ParseResultCode(rmv, rrc) || !rrc.Ok()) {
+                                continue;
+                            }
+                            const auto* t = rmv.FindTlv(0x01);
+                            if (!t || t->length < 4u) continue;
+                            const uint32_t cnt = qmi::LoadU32(t->data);
+                            const uint32_t max_e = static_cast<uint32_t>((t->length - 4u) / 5u);
+                            std::vector<uint32_t> unread_idxs;
+                            for (uint32_t i = 0; i < cnt && i < max_e && i < 64u; ++i) {
+                                const uint32_t idx = qmi::LoadU32(t->data + 4u + static_cast<size_t>(i) * 5u);
+                                const uint8_t tag = t->data[4u + static_cast<size_t>(i) * 5u + 4u];
+                                if (tag == 1u) unread_idxs.push_back(idx);
+                            }
+                            for (uint32_t idx : unread_idxs) {
+                                LogLine("[WMS sub=%u] Importing unread stored MT storage=%u idx=%u", sub_id, storage, idx);
+                                WmsReadAndImportOne(cli, active, storage, idx, opt.timeout_ms, sub_id, true);
+                            }
+                        }
+                    }
+                    BroadcastSmsState();
+                }
+            }
+        }
+
+        ipcr::RouterAddress from{};
+        std::vector<uint8_t> pkt;
+        if (port.Receive(from, pkt, 500u) != ipcr::TransportStatus::Ok) continue;
+        qmi::MessageView mv;
+        if (!qmi::ParseMessage(qmi::ByteSpan(pkt), mv) || mv.header.flags != qmi::kFlagIndication) continue;
+        if (mv.header.msg_id != qmi::msg::kWmsSetEventReport) continue;
+
+        if (const auto* t11 = mv.FindTlv(0x11); t11 && t11->length >= 8u) {
+            // transfer_route_mt_message: { u8 ack_ind, u32 txn_id LE, u8 format, u16 raw_len LE, u8 raw[] }
+            const uint8_t ack_ind = t11->data[0];
+            const uint32_t wms_txn = qmi::LoadU32(t11->data + 1);
+            const uint8_t fmt = t11->data[5];
+            const uint16_t raw_len = qmi::LoadU16(t11->data + 6);
+            if (static_cast<size_t>(raw_len) <= static_cast<size_t>(t11->length - 8u)) {
+                // On sub=0, EpiMbb owns WMS_SEND_ACK; on sub=1, epiimsd MUST ack cleanly.
+                if (sub_id == 1u && ack_ind == 0u) {
+                    uint8_t ack_buf[6];
+                    qmi::StoreU32(ack_buf, wms_txn);
+                    ack_buf[4] = 1u;  // WCDMA/3GPP
+                    ack_buf[5] = (fmt == qims::wms::kFormatGwPp) ? 1u : 0u;
+                    auto areq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsSendAck)
+                                    .AddTlv(0x01, ack_buf, sizeof(ack_buf))
+                                    .Finish();
+                    std::vector<uint8_t> aresp;
+                    (void)cli.Transact(active, qmi::ByteSpan(areq), aresp, opt.timeout_ms);
+                    LogLine("[WMS sub=%u] Sent WMS_SEND_ACK txn=%u ok=%u", sub_id, wms_txn, ack_buf[5]);
+                }
+                if (fmt == qims::wms::kFormatGwPp && raw_len > 0u) {
+                    spdu::DecodedSms dec{};
+                    if (spdu::DecodeDeliverPdu(t11->data + 8, raw_len, dec)) {
+                        HandleDecodedMtSms(sub_id, dec);
+                    } else {
+                        LogLine("[WMS sub=%u] WARN: Failed to decode transfer-route MT PDU (len=%u)",
+                                sub_id, raw_len);
+                    }
+                }
+            }
+            continue;
+        }
+        if (const auto* t10 = mv.FindTlv(0x10); t10 && t10->length >= 5u) {
+            const uint8_t storage = t10->data[0];
+            const uint32_t mem_idx = qmi::LoadU32(t10->data + 1);
+            if (mem_idx != 0xFFFFFFFFu) {
+                LogLine("[WMS sub=%u] MT stored event storage=%u idx=%u", sub_id, storage, mem_idx);
+                WmsReadAndImportOne(cli, active, storage, mem_idx, opt.timeout_ms, sub_id, true);
+            }
+        }
+    }
+    port.Close();
+}
+
+void HandleSmsPipeCommand(const std::shared_ptr<PipeClient>& c, const std::string& line, const Options& opt) {
+    sipc::ParsedCommand cmd{};
+    std::string perr;
+    if (!sipc::ParseCommandJson(line, cmd, perr)) {
+        LogLine("[SMS-PIPE] Bad command '%s': %s", line.c_str(), perr.c_str());
+        (void)WritePipeLine(c, sipc::SerializeReplyJson(false, 0, "", false, 0, 0, -1, perr) + "\n");
+        return;
+    }
+
+    if (cmd.cmd == "status") {
+        (void)WritePipeLine(c, BuildSmsStateJson() + "\n");
+        return;
+    }
+    if (cmd.cmd == "list") {
+        (void)WritePipeLine(c, BuildSmsMessagesJson() + "\n");
+        return;
+    }
+    if (cmd.cmd == "mark_read") {
+        uint32_t changed = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_sms_mtx);
+            changed = g_sms_store.MarkReadByPeer(cmd.peer);
+            if (changed > 0u) RewriteSmsStoreLocked();
+        }
+        (void)WritePipeLine(c, sipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, true, 0, 0, 0) + "\n");
+        if (changed > 0u) BroadcastSmsState();
+        return;
+    }
+    if (cmd.cmd == "delete_thread") {
+        uint32_t removed = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_sms_mtx);
+            removed = g_sms_store.DeleteThread(cmd.peer);
+            if (removed > 0u) RewriteSmsStoreLocked();
+        }
+        (void)WritePipeLine(c, sipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, true, 0, 0, 0) + "\n");
+        if (removed > 0u) {
+            BroadcastSmsMessages();
+            BroadcastSmsState();
+        }
+        return;
+    }
+    if (cmd.cmd == "delete_msg") {
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_sms_mtx);
+            removed = g_sms_store.DeleteById(cmd.id);
+            if (removed) RewriteSmsStoreLocked();
+        }
+        (void)WritePipeLine(c, sipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd,
+                                                        removed, cmd.id, 0, removed ? 0 : -1,
+                                                        removed ? "" : "not_found") + "\n");
+        if (removed) {
+            BroadcastSmsMessages();
+            BroadcastSmsState();
+        }
+        return;
+    }
+    if (cmd.cmd == "send") {
+        const uint32_t sub = cmd.has_sub ? cmd.sub : opt.sub_id;
+        bool sms_on_ims = false;
+        {
+            std::lock_guard<std::mutex> lk(g_phone_mtx);
+            if (sub < 2u) sms_on_ims = g_phone.ims_subs[sub].smsoip;
+        }
+        const uint8_t concat_ref = g_sms_concat_ref.fetch_add(1);
+        std::vector<std::vector<uint8_t>> pdus;
+        if (!spdu::EncodeSubmitPdus(cmd.to, cmd.text, concat_ref, pdus, {}, g_sms_mr.load())) {
+            (void)WritePipeLine(c, sipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd,
+                                                            false, 0, 0, -1, "invalid_pdu_or_recipient") + "\n");
+            return;
+        }
+        g_sms_mr.fetch_add(static_cast<uint8_t>(pdus.size()));
+
+        bool ok = false;
+        int64_t err = 0;
+        std::string err_text;
+        ipcr::IpcrWinPort port;
+        const DWORD oerr = port.Open();
+        if (oerr != ERROR_SUCCESS) {
+            err = -static_cast<int64_t>(oerr);
+            err_text = "ipc_open_failed";
+        } else {
+            ipcr::RouterService svc{};
+            if (!FindServiceMpss(port, qmi::svc::kWms, 1, svc)) {
+                err = -static_cast<int64_t>(ERROR_NOT_FOUND);
+                err_text = "wms_service_absent";
+            } else {
+                ipcr::QmiClient cli(port);
+                std::vector<uint8_t> resp;
+                qmi::MessageView mv;
+                qmi::ResultCode rc{};
+                auto breq = qmi::MessageBuilder(qmi::kFlagRequest, cli.NextTxnId(), qmi::msg::kWmsBindSubscription)
+                                .AddU8(0x01, static_cast<uint8_t>(sub))
+                                .Finish();
+                if (cli.Transact(svc.addr, qmi::ByteSpan(breq), resp, opt.timeout_ms) != ipcr::TransportStatus::Ok ||
+                    !qmi::ParseMessage(qmi::ByteSpan(resp), mv) || !qmi::ParseResultCode(mv, rc) || !rc.Ok()) {
+                    err = rc.error ? static_cast<int64_t>(rc.error) : qmi::err::kInternal;
+                    err_text = "wms_bind_failed";
+                } else {
+                    ok = true;
+                    for (size_t i = 0; i < pdus.size(); ++i) {
+                        auto sreq = qims::wms::BuildRawSendReq(cli.NextTxnId(), pdus[i],
+                                                               qims::wms::kFormatGwPp, sms_on_ims);
+                        if (sreq.empty() ||
+                            cli.Transact(svc.addr, qmi::ByteSpan(sreq), resp, 15000u) != ipcr::TransportStatus::Ok ||
+                            !qmi::ParseMessage(qmi::ByteSpan(resp), mv)) {
+                            ok = false;
+                            err = qmi::err::kInternal;
+                            err_text = "wms_send_transport_error";
+                            break;
+                        }
+                        qims::wms::RawSendResp sresp{};
+                        if (!qims::wms::ParseRawSendResp(mv, rc, sresp) || !rc.Ok()) {
+                            ok = false;
+                            err = rc.error ? static_cast<int64_t>(rc.error) : qmi::err::kInternal;
+                            char ebuf[128];
+                            std::snprintf(ebuf, sizeof(ebuf), "%s(cause=%u,rp=%u,tp=%u)",
+                                          qmi::ErrorName(rc.error), sresp.cause_code,
+                                          sresp.rp_cause, sresp.tp_cause);
+                            err_text = ebuf;
+                            break;
+                        }
+                    }
+                }
+            }
+            port.Close();
+        }
+
+        sipc::SmsMessage stored{};
+        {
+            std::lock_guard<std::mutex> lk(g_sms_mtx);
+            bool trimmed = false;
+            stored = g_sms_store.Add(sub, "out", cmd.to, cmd.text, CurrentUnixUtcSec(),
+                                     ok ? "sent" : "failed", true, trimmed);
+            if (trimmed) {
+                RewriteSmsStoreLocked();
+            } else {
+                AppendSmsStoreLocked(stored);
+            }
+        }
+        LogLine("[SMS-PIPE] SEND sub=%u to='%s' parts=%zu ims=%u -> ok=%d id=%llu err=%lld %s",
+                sub, cmd.to.c_str(), pdus.size(), sms_on_ims ? 1u : 0u,
+                ok ? 1 : 0, static_cast<unsigned long long>(stored.id),
+                static_cast<long long>(err), err_text.c_str());
+
+        (void)WritePipeLine(c, sipc::SerializeReplyJson(cmd.has_req_id, cmd.req_id, cmd.cmd, ok,
+                                                        stored.id, static_cast<uint32_t>(pdus.size()),
+                                                        err, err_text) + "\n");
+        BroadcastSmsMessage(stored);
+        return;
+    }
+}
+
+void SmsPipeClientThreadProc(std::shared_ptr<PipeClient> c, Options opt) {
+    LogLine("[SMS-PIPE] Client connected.");
+    (void)WritePipeLine(c, BuildSmsStateJson() + "\n");
+
+    std::string buf;
+    buf.reserve(1024);
+    char chunk[512];
+    while (!c->closed.load() && WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0) {
+        ResetEvent(c->read_event);
+        OVERLAPPED ov{};
+        ov.hEvent = c->read_event;
+        DWORD got = 0;
+        const BOOL ok = ReadFile(c->pipe, chunk, sizeof(chunk), &got, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) break;
+            const HANDLE evs[2] = {c->read_event, g_stop_event};
+            const DWORD w = WaitForMultipleObjects(2, evs, FALSE, INFINITE);
+            if (w != WAIT_OBJECT_0) {
+                CancelIoEx(c->pipe, &ov);
+                GetOverlappedResult(c->pipe, &ov, &got, TRUE);
+                break;
+            }
+            if (!GetOverlappedResult(c->pipe, &ov, &got, FALSE)) break;
+        }
+        if (got == 0) break;
+
+        buf.append(chunk, got);
+        for (;;) {
+            const size_t nl = buf.find('\n');
+            if (nl == std::string::npos) {
+                if (buf.size() > sipc::kMaxLineBytes) {
+                    LogLine("[SMS-PIPE] Dropping oversized client line (%zu B).", buf.size());
+                    c->closed.store(true);
+                    break;
+                }
+                break;
+            }
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) HandleSmsPipeCommand(c, line, opt);
+        }
+    }
+
+    c->closed.store(true);
+    {
+        std::lock_guard<std::mutex> wlk(c->write_mtx);
+        if (c->pipe != INVALID_HANDLE_VALUE) {
+            DisconnectNamedPipe(c->pipe);
+            CloseHandle(c->pipe);
+            c->pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+    LogLine("[SMS-PIPE] Client disconnected.");
+}
+
+void PruneClosedSmsPipeClients() {
+    std::vector<std::shared_ptr<PipeClient>> done;
+    {
+        std::lock_guard<std::mutex> lk(g_sms_pipe_mtx);
+        for (auto it = g_sms_pipe_clients.begin(); it != g_sms_pipe_clients.end();) {
+            if ((*it)->closed.load()) {
+                done.push_back(*it);
+                it = g_sms_pipe_clients.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& c : done) {
+        if (c->worker.joinable()) c->worker.join();
+        if (c->read_event) CloseHandle(c->read_event);
+        if (c->write_event) CloseHandle(c->write_event);
+    }
+}
+
+void SmsPipeServerThreadProc(Options opt) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        LogLine("[SMS-PIPE] ERROR: ConvertStringSecurityDescriptorToSecurityDescriptorW failed (%lu)",
+                static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    HANDLE conn_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!conn_ev) {
+        LocalFree(sd);
+        return;
+    }
+
+    LogLine("[SMS-PIPE] Listening on \\\\.\\pipe\\SpacewarMessages (max_clients=%u)", sipc::kMaxPipeClients);
+    while (WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0) {
+        PruneClosedSmsPipeClients();
+        HANDLE hp = CreateNamedPipeW(
+            sipc::kPipePathW,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            sipc::kMaxPipeClients,
+            32768,
+            32768,
+            0,
+            &sa);
+        if (hp == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_BUSY) {
+                WaitForSingleObject(g_stop_event, 100u);
+                continue;
+            }
+            LogLine("[SMS-PIPE] ERROR: CreateNamedPipeW failed (%lu)", static_cast<unsigned long>(err));
+            WaitForSingleObject(g_stop_event, 500u);
+            continue;
+        }
+
+        ResetEvent(conn_ev);
+        OVERLAPPED ov{};
+        ov.hEvent = conn_ev;
+        BOOL connected = ConnectNamedPipe(hp, &ov);
+        if (!connected) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                const HANDLE evs[2] = {conn_ev, g_stop_event};
+                const DWORD w = WaitForMultipleObjects(2, evs, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(hp, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(hp, &ov, &dummy, TRUE);
+                    CloseHandle(hp);
+                    break;
+                }
+                DWORD dummy = 0;
+                connected = GetOverlappedResult(hp, &ov, &dummy, FALSE);
+            }
+        }
+        if (!connected) {
+            CloseHandle(hp);
+            continue;
+        }
+
+        auto c = std::make_shared<PipeClient>();
+        c->pipe = hp;
+        c->read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        c->write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!c->read_event || !c->write_event) {
+            if (c->read_event) CloseHandle(c->read_event);
+            if (c->write_event) CloseHandle(c->write_event);
+            DisconnectNamedPipe(hp);
+            CloseHandle(hp);
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_sms_pipe_mtx);
+            g_sms_pipe_clients.push_back(c);
+        }
+        c->worker = std::thread(SmsPipeClientThreadProc, c, opt);
+    }
+
+    std::vector<std::shared_ptr<PipeClient>> remaining;
+    {
+        std::lock_guard<std::mutex> lk(g_sms_pipe_mtx);
+        remaining.swap(g_sms_pipe_clients);
+    }
+    for (const auto& c : remaining) {
+        c->closed.store(true);
+        if (c->worker.joinable()) c->worker.join();
+        if (c->read_event) CloseHandle(c->read_event);
+        if (c->write_event) CloseHandle(c->write_event);
+    }
+    CloseHandle(conn_ev);
+    LocalFree(sd);
+    LogLine("[SMS-PIPE] Server stopped.");
+}
+
 void PrintDryRun(const Options& opt) {
     qdcm::IpAddrInfo v6{qdcm::kFamilyIpv6, qims::FormatIpv6Compact({0x24, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})};
     const auto rsp = qdcm::BuildPdpActivateRsp(1, qmi::kResultSuccess, qmi::err::kNone, true, 1, true, 42, true, opt.sub_id);
@@ -1844,20 +2681,29 @@ int main(int argc, char** argv) {
             qdcm::kServiceId, qdcm::kServiceVersion, opt.sub_id, opt.ep_type, opt.iface_id,
             opt.mux_base, static_cast<unsigned>(opt.mux_base + opt.mux_count - 1), opt.fallback_v4 ? 1u : 0u);
 
+    g_sms_store_path = ComputeSmsStorePath(opt);
+    LoadSmsStoreFromDisk(g_sms_store_path);
+
     std::thread srv(ServerThreadProc, opt);
     std::thread imsa0(ImsaMonitorThreadProc, opt, 0u);
     std::thread imsa1(ImsaMonitorThreadProc, opt, 1u);
     std::thread voice0(VoiceMonitorThreadProc, opt, 0u);
     std::thread voice1(VoiceMonitorThreadProc, opt, 1u);
+    std::thread wms0(WmsMonitorThreadProc, opt, 0u);
+    std::thread wms1(WmsMonitorThreadProc, opt, 1u);
     std::thread pipe(PipeServerThreadProc, opt);
+    std::thread sms_pipe(SmsPipeServerThreadProc, opt);
 
     srv.join();
     SetEvent(g_stop_event);
     pipe.join();
+    sms_pipe.join();
     imsa0.join();
     imsa1.join();
     voice0.join();
     voice1.join();
+    wms0.join();
+    wms1.join();
     StopVoiceAudio("daemon_exit");
 
     CloseHandle(g_stop_event);
